@@ -43,14 +43,9 @@ else:
 from .photometry_model import match, make_sn_model, get_detection_limit_sn, format_color_term
 from .photometry_measure import measure_objects, _is_callable_fwhm, _fwhm_median, _get_sep_psf
 
-# Conditionally import SEP-based photometry if available
-try:
-    from .photometry_measure import measure_objects_sep, _HAS_SEP_OPTIMAL
-except ImportError:
-    _HAS_SEP_OPTIMAL = False
-
-# PSF-matched detection significance (sep-x 1.5+)
-_HAS_SEP_PSF_SNR = hasattr(sep, 'psf_snr')
+# _HAS_SEP_OPTIMAL is True when sep-x is installed, and then all features of
+# its latest version are assumed; with plain SEP only its basic API is used.
+from .photometry_measure import measure_objects_sep, _HAS_SEP_OPTIMAL
 
 # Detection kernel sigma as a fraction of the PSF sigma when it follows a known
 # FWHM in get_objects_sep(): near-matched-filter completeness for faint stars,
@@ -964,9 +959,9 @@ def get_objects_sep(
 
     sep_psf = None
     if psf is not None:
-        if not _HAS_SEP_PSF_SNR:
+        if not _HAS_SEP_OPTIMAL:
             raise RuntimeError(
-                "PSF-matched detection (psf=...) requires sep-x 1.5+ with psf_snr()"
+                "PSF-matched detection (psf=...) requires sep-x providing psf_snr()"
             )
         sep_psf = _get_sep_psf(psf, None, log)
         kernel = None
@@ -1286,13 +1281,13 @@ def get_objects_sep(
         # sub-objects sharing a flux peak (e.g. saturated cores split into
         # fragments) all converge to the same point. Negative seg_id tells
         # SEP to mask every pixel except those belonging to that source.
-        winpos_kwargs = {
-            'mask': mask | mask_bg | mask_segm,
-            'segmap': segm if segm.dtype == np.int32 else segm.astype(np.int32),
-            'seg_id': -np.arange(1, len(obj0) + 1, dtype=np.int32),
-        }
+        winpos_kwargs = {'mask': mask | mask_bg | mask_segm}
         if _HAS_SEP_OPTIMAL:
-            # SEP 1.4+ has maxstep parameter to cap position shift per iteration
+            # Segmentation-restricted centroiding is sep-x only
+            winpos_kwargs['segmap'] = segm if segm.dtype == np.int32 else segm.astype(np.int32)
+            winpos_kwargs['seg_id'] = -np.arange(1, len(obj0) + 1, dtype=np.int32)
+
+            # sep-x has maxstep parameter to cap position shift per iteration
             # Set to 0.2 * FWHM to avoid excessive drift in degenerate cases
             if fwhm_scalar is not None:
                 maxstep = 0.2 * fwhm_scalar * float(centroid_maxstep_scale)
@@ -1303,7 +1298,7 @@ def get_objects_sep(
                 raise ValueError("centroid_maxstep_scale should produce a positive finite maxstep")
             winpos_kwargs['maxstep'] = maxstep
 
-            # SEP 1.4+ also has maxshift parameter to cap the *total* drift
+            # sep-x also has maxshift parameter to cap the *total* drift
             # across all winpos iterations. Belt-and-braces alongside the
             # segmap restriction: bounds runaway centroids even when a source
             # spans a large segment (e.g. saturated cores with bloom trails).
@@ -1322,7 +1317,8 @@ def get_objects_sep(
         # pixel outside each source's footprint, so the winpos aperture always
         # overlaps masked pixels by construction. Keep TRUNC / ALLMASKED /
         # NONPOSITIVE — those still convey real centroiding-quality info.
-        flag_win &= ~int(sep.APER_HASMASKED)
+        if 'segmap' in winpos_kwargs:
+            flag_win &= ~int(sep.APER_HASMASKED)
     else:
         # Use initial positions from extraction
         xwin, ywin = obj0['x'], obj0['y']
@@ -1426,8 +1422,13 @@ def get_objects_sep(
     else:
         if optimal and not _HAS_SEP_OPTIMAL:
             log(
-                "WARNING: Optimal extraction requested but SEP 1.4+ not available, falling back to aperture photometry"
+                "WARNING: Optimal extraction requested but sep-x not available, falling back to aperture photometry"
             )
+        # Sigma-clipped annulus background is sep-x only; plain SEP uses the
+        # unclipped annulus mean
+        clip_kwargs = (
+            {'clip_sigma': clip_sigma, 'clip_iters': clip_iters} if _HAS_SEP_OPTIMAL else {}
+        )
         flux, fluxerr, flag = sep.sum_circle(
             image1,
             xwin[idx],
@@ -1437,8 +1438,7 @@ def get_objects_sep(
             gain=gain,
             mask=mask | mask_bg | mask_segm,
             bkgann=bkgann_phot,
-            clip_sigma=clip_sigma,
-            clip_iters=clip_iters,
+            **clip_kwargs,
         )
 
     # Background flux inside the aperture and its noise. The error is

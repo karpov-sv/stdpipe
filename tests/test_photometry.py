@@ -514,6 +514,10 @@ class TestSEPPhotometry:
         return image, blank, xs, ys
 
     @pytest.mark.unit
+    @pytest.mark.skipif(
+        not photometry._HAS_SEP_OPTIMAL,
+        reason="faint-star completeness with smoothing needs the sep-x cleaning fix",
+    )
     def test_get_objects_sep_kernel_follows_fwhm(self, monkeypatch):
         """With r0=None and a known FWHM, the detection kernel follows it."""
         fwhm = 3.0
@@ -573,6 +577,10 @@ class TestSEPPhotometry:
         assert recovered(obj4, hx, hy) <= 0.2 * recovered(obj0, hx, hy)
 
     @pytest.mark.unit
+    @pytest.mark.skipif(
+        not photometry._HAS_SEP_OPTIMAL,
+        reason="faint-star completeness with smoothing needs the sep-x cleaning fix",
+    )
     def test_get_objects_sep_minnthresh_auto(self):
         """minnthresh='auto' rejects hot pixels and 2-pixel cosmic rays with the
         FWHM-following kernel, without tuning, keeping faint stars."""
@@ -665,6 +673,10 @@ class TestSEPPhotometry:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("fwhm_arg", [True, False])
+    @pytest.mark.skipif(
+        not photometry._HAS_SEP_OPTIMAL,
+        reason="faint-star completeness with smoothing needs the sep-x cleaning fix",
+    )
     def test_get_objects_sep_auto_kernel_redetects(self, monkeypatch, fwhm_arg):
         """r0='auto' re-detects with the kernel following the estimated FWHM."""
         fwhm = 3.0
@@ -883,6 +895,7 @@ class TestSEPPhotometry:
         assert abs(dx) > 0.01 or abs(dy) > 0.01
 
     @pytest.mark.unit
+    @pytest.mark.skipif(not photometry._HAS_SEP_OPTIMAL, reason="requires sep-x")
     def test_get_objects_sep_centroid_maxstep_scale_is_forwarded(self, monkeypatch):
         """Windowed-centroid maxstep scaling should be forwarded to SEP."""
         rng = np.random.default_rng(321)
@@ -919,6 +932,7 @@ class TestSEPPhotometry:
         assert seen["maxstep"] == pytest.approx(0.2 * 3.0 * 2.0)
 
     @pytest.mark.unit
+    @pytest.mark.skipif(not photometry._HAS_SEP_OPTIMAL, reason="requires sep-x")
     def test_get_objects_sep_forwards_optimal_grouping_controls(self, monkeypatch):
         """Grouped optimal-extraction controls should be forwarded to SEP."""
         rng = np.random.default_rng(654)
@@ -955,7 +969,7 @@ class TestSEPPhotometry:
 
 
 @pytest.mark.skipif(
-    not photometry._HAS_SEP_PSF_SNR, reason="requires sep-x with psf_snr()"
+    not photometry._HAS_SEP_OPTIMAL, reason="requires sep-x with psf_snr()"
 )
 class TestSEPPSFDetection:
     """PSF-matched detection in get_objects_sep (psf=...)."""
@@ -1075,7 +1089,7 @@ class TestSEPPSFDetection:
     @pytest.mark.unit
     def test_requires_psf_snr(self, monkeypatch, simple_image):
         """Clear error when the installed SEP lacks psf_snr()."""
-        monkeypatch.setattr(photometry, "_HAS_SEP_PSF_SNR", False)
+        monkeypatch.setattr(photometry, "_HAS_SEP_OPTIMAL", False)
         with pytest.raises(RuntimeError, match="psf_snr"):
             photometry.get_objects_sep(
                 simple_image, psf=self._gaussian_psf_dict(), verbose=False
