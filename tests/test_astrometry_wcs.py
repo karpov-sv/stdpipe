@@ -7,6 +7,7 @@ and the fit_wcs_from_points dispatcher.
 
 import pytest
 import numpy as np
+from astropy.io import fits
 from astropy.wcs import WCS
 from astropy.wcs.wcs import Sip
 from astropy.coordinates import SkyCoord
@@ -378,6 +379,35 @@ class TestFitWCSFromPoints:
         )
         assert 'TAN' in wcs_fit.wcs.ctype[0]
         assert '-SIP' in wcs_fit.wcs.ctype[0]
+
+    @pytest.mark.parametrize("sip_degree", [0, 2])
+    @pytest.mark.parametrize("form", ["cdelt", "pc", "crota"])
+    def test_tan_init_without_cd(self, tan_wcs, form, sip_degree):
+        """Initial WCS given by CDELT, CDELT + PC or CDELT + CROTA (which has
+        neither PC nor CD) is folded to CD, both for the robust SIP fitter and
+        for astropy's fitter (sip_degree=0)."""
+        x, y, sky = _generate_stars(tan_wcs, n=100)
+
+        hdr = fits.Header({
+            'NAXIS': 2, 'NAXIS1': 1024, 'NAXIS2': 1024,
+            'CTYPE1': 'RA---TAN', 'CTYPE2': 'DEC--TAN',
+            'CRVAL1': 180.0, 'CRVAL2': 45.0, 'CRPIX1': 513.0, 'CRPIX2': 513.0,
+            'CDELT1': -3.3e-4, 'CDELT2': 3.3e-4,
+        })
+        if form == 'pc':
+            hdr.update({'PC1_1': 1.0, 'PC1_2': 0.0, 'PC2_1': 0.0, 'PC2_2': 1.0})
+        elif form == 'crota':
+            hdr['CROTA2'] = 0.0
+        init = WCS(hdr)
+        assert not init.wcs.has_cd()
+
+        wcs_fit = fit_wcs_from_points([x, y], sky, projection=init, sip_degree=sip_degree)
+
+        assert ('-SIP' in wcs_fit.wcs.ctype[0]) == (sip_degree > 0)
+        assert not init.wcs.has_cd()  # input WCS is not modified
+        ra, dec = wcs_fit.all_pix2world(x, y, 0)
+        sep = sky.separation(SkyCoord(ra, dec, unit='deg')).arcsec
+        assert np.max(sep) < 0.01
 
     def test_tan_no_sip(self, tan_wcs):
         """TAN without SIP goes through astropy's fitter."""

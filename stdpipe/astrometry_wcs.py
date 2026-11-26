@@ -772,6 +772,23 @@ def _wcs_to_linear(wcs_input: WCS, proj_code: str) -> WCS:
     return w
 
 
+def _fold_to_cd(wcs):
+    """Express the linear part of *wcs* as a CD matrix, in place.
+
+    The fitters work on CD, which CDELT, CDELT + PC and CDELT + CROTA (the
+    latter has neither PC nor CD) WCSs lack. pixel_scale_matrix folds
+    CDELT_i * PC_ij (or the CROTA rotation) with correct row scaling.
+    """
+    if not wcs.wcs.has_cd():
+        cd = wcs.pixel_scale_matrix
+        wcs.wcs.cdelt = (1.0, 1.0)
+        if wcs.wcs.has_pc():
+            wcs.wcs.__delattr__("pc")
+        wcs.wcs.cd = cd
+
+    return wcs
+
+
 def _fit_tan_sip_robust(
     xy,
     world_coords,
@@ -850,11 +867,7 @@ def _fit_tan_sip_robust(
         wcs = projection.deepcopy()
         wcs.sip = None
 
-    if wcs.wcs.has_pc():
-        # pixel_scale_matrix folds CDELT_i * PC_ij with correct row scaling
-        wcs.wcs.cd = wcs.pixel_scale_matrix
-        wcs.wcs.cdelt = (1.0, 1.0)
-        wcs.wcs.__delattr__("pc")
+    _fold_to_cd(wcs)
 
     xpmin, xpmax = xp.min(), xp.max()
     ypmin, ypmax = yp.min(), yp.max()
@@ -1144,6 +1157,10 @@ def fit_wcs_from_points(
 
     if effective_sip != sip_degree:
         log("SIP is not supported for this projection, ignoring sip_degree")
+
+    if isinstance(projection, WCS) and not projection.wcs.has_cd():
+        # astropy uses PC as CD, ignoring CDELT, and fails on CROTA
+        projection = _fold_to_cd(projection.deepcopy())
 
     log("Fitting WCS using astropy fit_wcs_from_points")
     return _astropy_fit(

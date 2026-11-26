@@ -652,6 +652,9 @@ def refine_wcs_simple(
     if isinstance(order, str) and order != 'auto':
         raise ValueError("order must be an integer or 'auto', not '%s'" % order)
 
+    if method not in ('astropy', 'astrometrynet'):
+        raise ValueError("method must be 'astropy' or 'astrometrynet', not '%s'" % method)
+
     if match:
         # Perform simple nearest-neighbor matching within given radius
         oidx, cidx, dist = spherical_match(

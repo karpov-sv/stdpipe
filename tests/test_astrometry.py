@@ -338,6 +338,19 @@ class TestRefineWcsSimple:
         with pytest.raises(ValueError):
             astrometry.refine_wcs_simple(obj, cat, order='best', match=False)
 
+    @pytest.mark.unit
+    def test_invalid_method(self):
+        obj, cat = _make_simple_refine_data(False)
+
+        with pytest.raises(ValueError, match='method'):
+            astrometry.refine_wcs_simple(obj, cat, match=False, method='standard')
+
+        # Unknown method in the high-level routine is an error, not a None WCS
+        from stdpipe import pipeline
+
+        with pytest.raises(ValueError, match='quadhash'):
+            pipeline.refine_astrometry(obj, cat, method='standard')
+
 
 class TestRefineAstrometryResidualField:
     """``pipeline.refine_astrometry`` ``refine_residual_field=True`` path."""
