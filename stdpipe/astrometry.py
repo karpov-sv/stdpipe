@@ -444,6 +444,8 @@ def blind_match_objects(
 
     if res == 0 and os.path.exists(wcsname):
         header = fits.getheader(wcsname)
+        header["RADESYS"] = "ICRS"
+        header.pop("EQUINOX", None)
         wcs = WCS(header)
 
         ra0, dec0, sr0 = get_frame_center(wcs=wcs, width=width, height=height)
@@ -571,6 +573,8 @@ def blind_match_astrometrynet(
         header = None
 
     if header is not None:
+        header["RADESYS"] = "ICRS"
+        header.pop("EQUINOX", None)
         wcs = WCS(header)
 
         if update:
