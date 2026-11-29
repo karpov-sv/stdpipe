@@ -242,8 +242,11 @@ class TestFitZPNSIP:
             sep = SkyCoord(ra, dec, unit='deg').separation(sky).arcsec
             seps[order] = np.median(sep)
 
-        # Order 3 should be at least as good as order 2
-        assert seps[3] <= seps[2] * 1.1, (
+        # Noiseless data: both orders reach the floor set by the PV/SIP
+        # alternation convergence tolerance (a few mas), where their ordering
+        # is arbitrary, so only require order 3 not to be worse above it.
+        assert seps[2] < 0.01, f"SIP2 median residual {seps[2]:.4f}\" > 0.01\""
+        assert seps[3] <= max(seps[2] * 1.1, 0.01), (
             f"SIP3 ({seps[3]:.4f}\") worse than SIP2 ({seps[2]:.4f}\")"
         )
 
