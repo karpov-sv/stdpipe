@@ -1551,9 +1551,8 @@ def xmatch_objects(
 ):
     """Cross-match object list with a Vizier catalogue using the CDS XMatch service.
 
-    Falls back to fetching the catalogue directly (via :func:`get_cat_vizier`,
-    including its own non-VizieR fallback sources) and matching it locally if
-    CDS XMatch itself is unreachable.
+    Falls back to fetching the catalogue directly and matching locally if CDS XMatch
+    is unreachable.
 
     Parameters
     ----------
@@ -1572,13 +1571,13 @@ def xmatch_objects(
     timeout : float or (float, float), optional
         Request timeout, as a single value or a ``(connect, read)`` tuple.
     verbose : bool or callable, optional
-        Logging control.
+        Whether to show verbose messages. May be boolean or a ``print``-like callable.
 
     Returns
     -------
     astropy.table.Table or None
-        Table of matched objects augmented with columns from the Vizier catalogue,
-        or None if no matches are found or the catalogue is unavailable from any source.
+        Table of matched objects augmented with columns from the Vizier catalogue
+        (empty when no matches), or None if the catalogue could not be reached.
     """
     log = (verbose if callable(verbose) else print) if verbose else lambda *args, **kwargs: None
 
@@ -1591,13 +1590,7 @@ def xmatch_objects(
         if col not in obj.colnames:
             raise KeyError(f"Column {col} not found in the object list")
 
-    xcat = None
-    try:
-        xcat = _xmatch_objects_cds(obj, vizier_id, sr, col_ra, col_dec, timeout=timeout)
-        _sanitize_column_names(xcat)
-    except Exception as e:
-        warnings.warn(f"CDS XMatch query failed for catalogue {catalog}: {e}")
-        log('CDS XMatch failed:', str(e)[:200])
+    xcat = _xmatch_objects_cds(obj, vizier_id, sr, col_ra, col_dec, timeout=timeout, catalog=catalog, log=log)
 
     if xcat is None:
         xcat = _xmatch_objects_fallback(obj, catalog, sr, col_ra, col_dec, timeout=timeout, log=log)
@@ -1611,44 +1604,86 @@ def xmatch_objects(
     return xcat
 
 
-def _xmatch_objects_cds(obj, vizier_id, sr, col_ra, col_dec, timeout=(10, 60)):
-    """Raw CDS XMatch REST call, bypassing ``astroquery.xmatch.XMatch``.
+_xmatch_table_names_cache = {'tables': None, 'fetched_at': None}
+_XMATCH_TABLE_CACHE_TTL = 86400  # 1 day
 
-    astroquery's client calls ``is_table_available()`` internally before
-    every query (twice, for ``cat2``), which issues its own GET request with
-    no timeout at all (``astroquery.query.BaseQuery._request`` defaults to
-    ``timeout=None``, i.e. block forever - confirmed in its source and live:
-    a down server hangs well past ``XMatch.TIMEOUT``, which only bounds the
-    main POST). A direct POST with an explicit ``requests`` timeout, matching
-    the exact field names astroquery itself sends, avoids that entirely.
+
+def _xmatch_available_tables(timeout=(10, 60), log=None):
+    """List of VizieR table names known to CDS XMatch, cached for a day.
+
+    Returns older cache or None if the list cannot be fetched.
     """
-    csv_buf = io.StringIO()
-    obj.write(csv_buf, format='ascii.csv')
-    csv_buf.seek(0)
+    log = log or (lambda *args, **kwargs: None)
+    now = time.monotonic()
+    cached = _xmatch_table_names_cache['tables']
+    fetched_at = _xmatch_table_names_cache['fetched_at']
+    if cached is not None and fetched_at is not None and now - fetched_at < _XMATCH_TABLE_CACHE_TTL:
+        return cached
 
-    payload = {
-        'request': 'xmatch',
-        'distMaxArcsec': (sr * u.deg).to(u.arcsec).value,
-        'RESPONSEFORMAT': 'votable',
-        'cat2': 'vizier:' + vizier_id,
-        'area': 'allsky',
-        'colRA1': col_ra,
-        'colDec1': col_dec,
-    }
-    files = {'cat1': ('cat1.csv', csv_buf.read())}
+    try:
+        r = requests.get(
+            f'{_XMATCH_URL}/tables',
+            params={'action': 'getVizieRTableNames', 'RESPONSEFORMAT': 'txt'},
+            timeout=timeout,
+        )
+        r.raise_for_status()
+        tables = frozenset(r.text.splitlines())
+    except Exception as e:
+        log('Could not fetch the CDS XMatch table list:', str(e)[:200])
+        return cached  # None, or a stale-but-still-usable previous list
 
-    r = requests.post(_XMATCH_URL, data=payload, files=files, timeout=timeout)
-    r.raise_for_status()
+    _xmatch_table_names_cache['tables'] = tables
+    _xmatch_table_names_cache['fetched_at'] = now
+    return tables
 
-    return Table.read(io.BytesIO(r.content), format='votable', use_names_over_ids=True)
+
+def _xmatch_objects_cds(obj, vizier_id, sr, col_ra, col_dec, timeout=(10, 60), catalog=None, log=None):
+    """CDS XMatch REST call.
+
+    Note: astroquery calls ``is_table_available()`` without timeout, so cannot
+    be used reliably.
+
+    Returns None if the request fails.
+    """
+    log = log or (lambda *args, **kwargs: None)
+    try:
+        # Vizier CDS catalogue name
+        stripped = vizier_id[len('vizier:'):] if vizier_id.startswith('vizier:') else vizier_id
+        tables = _xmatch_available_tables(timeout=timeout, log=log)
+        cat2 = stripped if (tables is not None and stripped not in tables) else 'vizier:' + stripped
+
+        csv_buf = io.StringIO()
+        obj.write(csv_buf, format='ascii.csv')
+        csv_buf.seek(0)
+
+        payload = {
+            'request': 'xmatch',
+            'distMaxArcsec': (sr * u.deg).to(u.arcsec).value,
+            'RESPONSEFORMAT': 'votable',
+            'cat2': cat2,
+            'area': 'allsky',
+            'colRA1': col_ra,
+            'colDec1': col_dec,
+        }
+        files = {'cat1': ('cat1.csv', csv_buf.read())}
+
+        r = requests.post(_XMATCH_URL, data=payload, files=files, timeout=timeout)
+        r.raise_for_status()
+
+        xcat = Table.read(io.BytesIO(r.content), format='votable', use_names_over_ids=True)
+        _sanitize_column_names(xcat)
+        return xcat
+    except Exception as e:
+        warnings.warn(f"CDS XMatch query failed for catalogue {catalog}: {e}")
+        log('CDS XMatch failed:', str(e)[:200])
+        return None
 
 
 def _xmatch_objects_fallback(obj, catalog, sr, col_ra, col_dec, timeout=(10, 60), log=None):
-    """CDS XMatch fallback: fetch the catalogue directly (:func:`get_cat_vizier`,
-    including its own non-VizieR fallback sources) and match it locally,
-    reproducing CDS XMatch's own output shape (``angDist`` in arcsec first,
-    then cat1's columns, then cat2's - confirmed against astroquery's own
-    XMatch remote test fixtures) for drop-in compatibility with callers.
+    """CDS XMatch fallback: fetch the catalogue directly and match it locally.
+    Reproduces CDS XMatch output shape.
+
+    Returns None on error.
     """
     log = log or (lambda *args, **kwargs: None)
     try:
@@ -1667,11 +1702,9 @@ def _xmatch_objects_fallback(obj, catalog, sr, col_ra, col_dec, timeout=(10, 60)
     oidx, cidx, dist = astrometry.spherical_match(
         obj[col_ra], obj[col_dec], cat['RAJ2000'], cat['DEJ2000'], sr
     )
-    if not len(oidx):
-        return None
 
     xcat = hstack([obj[oidx], cat[cidx]])
-    xcat['angDist'] = dist * 3600.0  # CDS XMatch's own convention: arcsec
+    xcat['angDist'] = dist * 3600.0  # CDS XMatch's convention
 
     return xcat[['angDist'] + [c for c in xcat.colnames if c != 'angDist']]
 
@@ -1737,11 +1770,12 @@ def xmatch_skybot(obj, sr=10 / 3600, time=None, col_ra='ra', col_dec='dec', col_
     return xcat
 
 
-def xmatch_ned(obj, sr=3 / 3600, col_ra='ra', col_dec='dec', col_id='id'):
+def xmatch_ned(obj, sr=3 / 3600, col_ra='ra', col_dec='dec', col_id='id', verbose=False):
     """Cross-match object list with NED database entries.
 
     .. note::
         Queries NED one object at a time, so this is slow for large lists.
+        A single failing query aborts all the remaining ones.
 
     Parameters
     ----------
@@ -1755,24 +1789,30 @@ def xmatch_ned(obj, sr=3 / 3600, col_ra='ra', col_dec='dec', col_id='id'):
         Column name in ``obj`` containing Declination values.
     col_id : str, optional
         Column name in ``obj`` containing unique object identifiers.
+    verbose : bool or callable, optional
+        Logging control.
 
     Returns
     -------
     astropy.table.Table or list
         Table of NED objects with an ``id`` column referencing the matched input
-        objects, or an empty list if no matches are found.
+        objects, or an empty list if no matches are found or NED is unreachable.
     """
+    log = (verbose if callable(verbose) else print) if verbose else lambda *args, **kwargs: None
 
     xcat = []
 
-    # FIXME: is there more optimal way to query NED for multiple sky positions?..
-    for row in obj:
-        res = Ned().query_region(SkyCoord(row[col_ra], row[col_dec], unit='deg'), sr * u.deg)
+    try:
+        # FIXME: is there more optimal way to query NED for multiple sky positions?..
+        for row in obj:
+            res = Ned().query_region(SkyCoord(row[col_ra], row[col_dec], unit='deg'), radius=sr * u.deg)
 
-        if res:
-            res['id'] = row[col_id]
+            if res:
+                res['id'] = row[col_id]
 
-            xcat.append(res)
+                xcat.append(res)
+    except Exception as e:
+        log('NED query failed :', str(e)[:200])
 
     if xcat:
         xcat = vstack(xcat, join_type='exact', metadata_conflicts='silent')

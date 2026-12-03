@@ -1735,6 +1735,19 @@ class TestXmatchObjects:
     xmatch_objects bypasses it with a raw, timeout-bound POST and falls back
     to a direct VizieR catalogue fetch plus local match on any failure."""
 
+    @pytest.fixture(autouse=True)
+    def _mock_xmatch_table_list(self, monkeypatch):
+        """Every call decides the cat2 vizier: prefix from CDS XMatch's live
+        table list (see TestXmatchCat2Identifier) - keep that off the real
+        network here and start each test with a cold cache."""
+        monkeypatch.setattr(catalogs, '_xmatch_table_names_cache', {'tables': None, 'fetched_at': None})
+        monkeypatch.setattr(
+            catalogs.requests, 'get',
+            lambda *a, **kw: _FakeTapResponse(
+                status_code=200, text='II/349/ps1\nII/246/out\nII/336/apass9\n'
+            ),
+        )
+
     def _obj_table(self):
         obj = Table()
         obj['ra'] = [10.0]
@@ -1833,7 +1846,11 @@ class TestXmatchObjects:
             assert catalogs.xmatch_objects(self._obj_table(), catalog='ps1') is None
 
     @pytest.mark.unit
-    def test_returns_none_when_no_positions_match_within_radius(self, monkeypatch):
+    def test_returns_empty_table_when_no_positions_match_within_radius(self, monkeypatch):
+        """A successful fallback fetch that finds zero local matches is a
+        valid empty result, not a failure - matches CDS XMatch's own
+        behaviour on a genuine zero-match query (a real fetch failure
+        still returns None, see test_returns_none_when_every_source_fails)."""
         monkeypatch.setattr(
             catalogs.requests, 'post',
             lambda *a, **kw: (_ for _ in ()).throw(requests.exceptions.ConnectTimeout('down')),
@@ -1846,7 +1863,10 @@ class TestXmatchObjects:
         monkeypatch.setattr(catalogs, 'get_cat_vizier', lambda *a, **kw: cat)
 
         with pytest.warns(UserWarning):
-            assert catalogs.xmatch_objects(self._obj_table(), catalog='ps1', sr=3 / 3600) is None
+            xcat = catalogs.xmatch_objects(self._obj_table(), catalog='ps1', sr=3 / 3600)
+
+        assert xcat is not None
+        assert len(xcat) == 0
 
     @pytest.mark.unit
     def test_missing_coordinate_column_raises(self):
@@ -1880,6 +1900,156 @@ class TestXmatchObjects:
         assert xcat.colnames == ['angDist', 'r_mag']
 
 
+class TestXmatchCat2Identifier:
+    """Deciding the CDS XMatch ``cat2`` identifier: a recognized catalogue
+    (anything found in CDS XMatch's own live table list) gets a ``vizier:``
+    prefix added, an unrecognized one is sent as-is. Decided from that live
+    list (cached for a day) rather than a hardcoded set of names.
+
+    Note: a real captured response from CDS XMatch's own
+    ``getVizieRTableNames`` action (astroquery's
+    ``astroquery/xmatch/tests/data/tables.csv`` test fixture) shows that
+    list isn't VizieR-only despite its name - it also includes a handful of
+    CDS-native catalogues (``simbad``, ``UKIDSS_DR5_LAS``,
+    ``GAIA_GUMS_STARS``), which therefore *do* get the ``vizier:`` prefix
+    too, same as a real VizieR table. There is no confirmed real identifier
+    that is recognized by CDS XMatch yet stays unprefixed; the "not found"
+    branch below is exercised with a synthetic placeholder name instead.
+    """
+
+    def _obj_table(self):
+        obj = Table()
+        obj['ra'] = [10.0]
+        obj['dec'] = [20.0]
+        obj['id'] = [1]
+        return obj
+
+    def _reset_cache(self, monkeypatch):
+        monkeypatch.setattr(catalogs, '_xmatch_table_names_cache', {'tables': None, 'fetched_at': None})
+
+    @pytest.mark.unit
+    def test_unrecognized_catalog_not_in_live_table_list_is_sent_unprefixed(self, monkeypatch):
+        self._reset_cache(monkeypatch)
+        monkeypatch.setattr(
+            catalogs.requests, 'get',
+            lambda *a, **kw: _FakeTapResponse(status_code=200, text='II/349/ps1\nII/246/out\n'),
+        )
+        captured = {}
+
+        def fake_post(url, data=None, files=None, timeout=None):
+            captured['data'] = data
+            return _FakeTapResponse(status_code=200, content=_FAKE_XMATCH_VOTABLE.encode())
+
+        monkeypatch.setattr(catalogs.requests, 'post', fake_post)
+
+        catalogs.xmatch_objects(self._obj_table(), catalog='my_custom_catalog', augment_bands=False)
+
+        assert captured['data']['cat2'] == 'my_custom_catalog'
+
+    @pytest.mark.unit
+    def test_unregistered_catalog_found_in_live_table_list_is_prefixed(self, monkeypatch):
+        self._reset_cache(monkeypatch)
+        monkeypatch.setattr(
+            catalogs.requests, 'get',
+            lambda *a, **kw: _FakeTapResponse(status_code=200, text='J/A+A/113/61/table2\nII/246/out\n'),
+        )
+        captured = {}
+
+        def fake_post(url, data=None, files=None, timeout=None):
+            captured['data'] = data
+            return _FakeTapResponse(status_code=200, content=_FAKE_XMATCH_VOTABLE.encode())
+
+        monkeypatch.setattr(catalogs.requests, 'post', fake_post)
+
+        catalogs.xmatch_objects(self._obj_table(), catalog='J/A+A/113/61/table2', augment_bands=False)
+
+        assert captured['data']['cat2'] == 'vizier:J/A+A/113/61/table2'
+
+    @pytest.mark.unit
+    def test_cds_native_catalogues_are_prefixed_like_real_vizier_tables(self, monkeypatch):
+        """Grounded in a real captured getVizieRTableNames response
+        (astroquery's own test fixture): 'simbad', 'UKIDSS_DR5_LAS' and
+        'GAIA_GUMS_STARS' are all present in it despite not being VizieR
+        tables, so they all get the vizier: prefix same as a real one."""
+        self._reset_cache(monkeypatch)
+        monkeypatch.setattr(
+            catalogs.requests, 'get',
+            lambda *a, **kw: _FakeTapResponse(
+                status_code=200, text='simbad\nUKIDSS_DR5_LAS\nGAIA_GUMS_STARS\nII/246/out\n'
+            ),
+        )
+        captured = {}
+
+        def fake_post(url, data=None, files=None, timeout=None):
+            captured.setdefault('cat2s', []).append(data['cat2'])
+            return _FakeTapResponse(status_code=200, content=_FAKE_XMATCH_VOTABLE.encode())
+
+        monkeypatch.setattr(catalogs.requests, 'post', fake_post)
+
+        for name in ('simbad', 'UKIDSS_DR5_LAS', 'GAIA_GUMS_STARS'):
+            catalogs.xmatch_objects(self._obj_table(), catalog=name, augment_bands=False)
+
+        assert captured['cat2s'] == ['vizier:simbad', 'vizier:UKIDSS_DR5_LAS', 'vizier:GAIA_GUMS_STARS']
+
+    @pytest.mark.unit
+    def test_table_list_is_cached_for_a_day(self, monkeypatch):
+        self._reset_cache(monkeypatch)
+        get_calls = []
+        monkeypatch.setattr(
+            catalogs.requests, 'get',
+            lambda *a, **kw: get_calls.append(1) or _FakeTapResponse(status_code=200, text='II/246/out\n'),
+        )
+        monkeypatch.setattr(
+            catalogs.requests, 'post',
+            lambda *a, **kw: _FakeTapResponse(status_code=200, content=_FAKE_XMATCH_VOTABLE.encode()),
+        )
+
+        catalogs.xmatch_objects(self._obj_table(), catalog='my_custom_catalog', augment_bands=False)
+        catalogs.xmatch_objects(self._obj_table(), catalog='my_custom_catalog', augment_bands=False)
+
+        assert len(get_calls) == 1
+
+    @pytest.mark.unit
+    def test_table_list_cache_expires_after_a_day(self, monkeypatch):
+        self._reset_cache(monkeypatch)
+        get_calls = []
+        monkeypatch.setattr(
+            catalogs.requests, 'get',
+            lambda *a, **kw: get_calls.append(1) or _FakeTapResponse(status_code=200, text='II/246/out\n'),
+        )
+        monkeypatch.setattr(
+            catalogs.requests, 'post',
+            lambda *a, **kw: _FakeTapResponse(status_code=200, content=_FAKE_XMATCH_VOTABLE.encode()),
+        )
+
+        catalogs.xmatch_objects(self._obj_table(), catalog='my_custom_catalog', augment_bands=False)
+        # Simulate the cached list having been fetched over a day ago.
+        catalogs._xmatch_table_names_cache['fetched_at'] -= catalogs._XMATCH_TABLE_CACHE_TTL + 1
+        catalogs.xmatch_objects(self._obj_table(), catalog='my_custom_catalog', augment_bands=False)
+
+        assert len(get_calls) == 2
+
+    @pytest.mark.unit
+    def test_table_list_fetch_failure_defaults_to_prefixing(self, monkeypatch):
+        self._reset_cache(monkeypatch)
+        monkeypatch.setattr(
+            catalogs.requests, 'get',
+            lambda *a, **kw: (_ for _ in ()).throw(requests.exceptions.ConnectTimeout('down')),
+        )
+        captured = {}
+
+        def fake_post(url, data=None, files=None, timeout=None):
+            captured['data'] = data
+            return _FakeTapResponse(status_code=200, content=_FAKE_XMATCH_VOTABLE.encode())
+
+        monkeypatch.setattr(catalogs.requests, 'post', fake_post)
+
+        xcat = catalogs.xmatch_objects(self._obj_table(), catalog='my_custom_catalog', augment_bands=False)
+
+        assert xcat is not None
+        assert captured['data']['cat2'] == 'vizier:my_custom_catalog'
+
+
 class TestXmatchSkybot:
     """Test handling of unusable SkyBoT replies."""
 
@@ -1906,6 +2076,75 @@ class TestXmatchSkybot:
         monkeypatch.setattr(catalogs.Skybot, 'cone_search', lambda *args, **kwargs: reply)
 
         assert catalogs.xmatch_skybot(self._obj(), time='2026-09-26T00:00:00') is None
+
+
+class TestXmatchNed:
+    """NED is queried one object at a time; a single failing query aborts
+    all the remaining ones (rather than being skipped and moving on), so
+    that an unreachable NED fails fast instead of waiting out a timeout
+    once per object. Matches found before the failure are still kept."""
+
+    def _obj(self):
+        obj = Table()
+        obj['ra'] = [10.0, 10.01, 10.02]
+        obj['dec'] = [20.0, 20.01, 20.02]
+        obj['id'] = [1, 2, 3]
+        return obj
+
+    @pytest.mark.unit
+    def test_all_queries_succeed(self, monkeypatch):
+        import astroquery.ipac.ned as ned_module
+
+        match = Table()
+        match['Object Name'] = ['NGC 1']
+
+        monkeypatch.setattr(ned_module.NedClass, 'query_region', lambda self, *a, **kw: match.copy())
+
+        result = catalogs.xmatch_ned(self._obj())
+
+        assert len(result) == 3
+        assert list(result['id']) == [1, 2, 3]
+
+    @pytest.mark.unit
+    def test_returns_empty_list_when_the_first_query_fails(self, monkeypatch):
+        import astroquery.ipac.ned as ned_module
+
+        def query_region(self, *args, **kwargs):
+            raise ConnectionError('NED unreachable')
+
+        monkeypatch.setattr(ned_module.NedClass, 'query_region', query_region)
+
+        result = catalogs.xmatch_ned(self._obj())
+
+        assert result == []
+
+    @pytest.mark.unit
+    def test_a_failing_query_aborts_remaining_ones_but_keeps_earlier_matches(self, monkeypatch):
+        """A failure partway through stops the loop immediately instead of
+        continuing to the next object, but whatever matched before it is
+        still returned."""
+        import astroquery.ipac.ned as ned_module
+
+        match = Table()
+        match['Object Name'] = ['NGC 1']
+
+        calls = []
+
+        def query_region(self, coordinates, **kwargs):
+            calls.append(coordinates)
+            if len(calls) == 2:
+                raise ConnectionError('transient NED failure')
+            return match.copy()
+
+        monkeypatch.setattr(ned_module.NedClass, 'query_region', query_region)
+
+        messages = []
+        result = catalogs.xmatch_ned(self._obj(), verbose=lambda *a: messages.append(a))
+
+        assert len(result) == 1
+        assert result['id'][0] == 1
+        assert len(calls) == 2  # the third object is never attempted
+        assert any('NED query failed' in ' '.join(str(p) for p in m) for m in messages)
 
 
 if __name__ == '__main__':

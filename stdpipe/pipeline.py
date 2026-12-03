@@ -656,6 +656,7 @@ def filter_transient_candidates(
             col_id=col_id,
             col_ra=obj_col_ra,
             col_dec=obj_col_dec,
+            verbose=verbose,
         )
         if xcat is not None and len(xcat):
             cand_idx &= ~np.isin(obj[col_id], xcat[col_id])
