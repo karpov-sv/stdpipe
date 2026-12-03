@@ -5,13 +5,12 @@ Module containing the routines for handling various online catalogues.
 import io, os, posixpath, re, shutil, tempfile, time, warnings
 import numpy as np
 
-from astropy.table import Table, MaskedColumn, vstack
+from astropy.table import Table, MaskedColumn, vstack, hstack
 from astropy.io.votable import parse as parse_votable
 import requests
 
 from astroquery.vizier import Vizier
 from astroquery.exceptions import TableParseError
-from astroquery.xmatch import XMatch
 from astroquery.imcce import Skybot
 from astroquery.ipac.ned import Ned
 from astropy.coordinates import SkyCoord
@@ -1477,8 +1476,18 @@ def get_cat_vizier(
     return cat
 
 
-def xmatch_objects(obj, catalog='ps1', sr=3 / 3600, col_ra='ra', col_dec='dec', augment_bands=True):
+_XMATCH_URL = 'http://cdsxmatch.u-strasbg.fr/xmatch/api/v1/sync'
+
+
+def xmatch_objects(
+    obj, catalog='ps1', sr=3 / 3600, col_ra='ra', col_dec='dec',
+    augment_bands=True, timeout=(10, 60), verbose=False,
+):
     """Cross-match object list with a Vizier catalogue using the CDS XMatch service.
+
+    Falls back to fetching the catalogue directly (via :func:`get_cat_vizier`,
+    including its own non-VizieR fallback sources) and matching it locally if
+    CDS XMatch itself is unreachable.
 
     Parameters
     ----------
@@ -1494,31 +1503,105 @@ def xmatch_objects(obj, catalog='ps1', sr=3 / 3600, col_ra='ra', col_dec='dec', 
         Column name in ``obj`` containing Declination values.
     augment_bands : bool, optional
         If True (default), augment photometry with derived bands where supported.
+    timeout : float or (float, float), optional
+        Request timeout, as a single value or a ``(connect, read)`` tuple.
+    verbose : bool or callable, optional
+        Logging control.
 
     Returns
     -------
-    astropy.table.Table
-        Table of matched objects augmented with columns from the Vizier catalogue.
+    astropy.table.Table or None
+        Table of matched objects augmented with columns from the Vizier catalogue,
+        or None if no matches are found or the catalogue is unavailable from any source.
     """
+    log = (verbose if callable(verbose) else print) if verbose else lambda *args, **kwargs: None
 
     if catalog in catalogs:
         vizier_id = catalogs.get(catalog)['vizier']
     else:
         vizier_id = catalog
 
-    xcat = XMatch().query(
-        cat1=obj,
-        cat2='vizier:' + vizier_id,
-        max_distance=sr * u.deg,
-        colRA1=col_ra,
-        colDec1=col_dec,
-    )
+    xcat = None
+    try:
+        xcat = _xmatch_objects_cds(obj, vizier_id, sr, col_ra, col_dec, timeout=timeout)
+    except Exception as e:
+        log('CDS XMatch failed:', str(e)[:200])
+
+    if xcat is None:
+        xcat = _xmatch_objects_fallback(obj, catalog, sr, col_ra, col_dec, timeout=timeout, log=log)
+        if xcat is None:
+            return None
 
     if augment_bands:
         # Augment catalogue with additional bandpasses
         augment_cat_bands(xcat, catalog=catalog if catalog in catalogs else None)
 
     return xcat
+
+
+def _xmatch_objects_cds(obj, vizier_id, sr, col_ra, col_dec, timeout=(10, 60)):
+    """Raw CDS XMatch REST call, bypassing ``astroquery.xmatch.XMatch``.
+
+    astroquery's client calls ``is_table_available()`` internally before
+    every query (twice, for ``cat2``), which issues its own GET request with
+    no timeout at all (``astroquery.query.BaseQuery._request`` defaults to
+    ``timeout=None``, i.e. block forever - confirmed in its source and live:
+    a down server hangs well past ``XMatch.TIMEOUT``, which only bounds the
+    main POST). A direct POST with an explicit ``requests`` timeout, matching
+    the exact field names astroquery itself sends, avoids that entirely.
+    """
+    csv_buf = io.StringIO()
+    obj.write(csv_buf, format='ascii.csv')
+    csv_buf.seek(0)
+
+    payload = {
+        'request': 'xmatch',
+        'distMaxArcsec': (sr * u.deg).to(u.arcsec).value,
+        'RESPONSEFORMAT': 'votable',
+        'cat2': 'vizier:' + vizier_id,
+        'area': 'allsky',
+        'colRA1': col_ra,
+        'colDec1': col_dec,
+    }
+    files = {'cat1': ('cat1.csv', csv_buf.read())}
+
+    r = requests.post(_XMATCH_URL, data=payload, files=files, timeout=timeout)
+    r.raise_for_status()
+
+    return Table.read(io.BytesIO(r.content), format='votable', use_names_over_ids=True)
+
+
+def _xmatch_objects_fallback(obj, catalog, sr, col_ra, col_dec, timeout=(10, 60), log=None):
+    """CDS XMatch fallback: fetch the catalogue directly (:func:`get_cat_vizier`,
+    including its own non-VizieR fallback sources) and match it locally,
+    reproducing CDS XMatch's own output shape (``angDist`` in arcsec first,
+    then cat1's columns, then cat2's - confirmed against astroquery's own
+    XMatch remote test fixtures) for drop-in compatibility with callers.
+    """
+    log = log or (lambda *args, **kwargs: None)
+    try:
+        ra0, dec0, obj_sr0 = astrometry.get_objects_center(obj, col_ra=col_ra, col_dec=col_dec)
+    except Exception as e:
+        log('Could not determine field center for XMatch fallback:', str(e)[:200])
+        return None
+
+    log('Trying a direct VizieR catalogue fetch and local match as an XMatch fallback')
+    cat = get_cat_vizier(
+        ra0, dec0, obj_sr0 + 2.0 * sr, catalog, augment_bands=False, timeout=timeout, verbose=log
+    )
+    if cat is None or not len(cat):
+        return None
+
+    oidx, cidx, dist = astrometry.spherical_match(
+        obj[col_ra], obj[col_dec], cat['RAJ2000'], cat['DEJ2000'], sr
+    )
+    if not len(oidx):
+        return None
+
+    xcat = hstack([obj[oidx], cat[cidx]])
+    xcat['angDist'] = dist * 3600.0  # CDS XMatch's own convention: arcsec
+
+    return xcat[['angDist'] + [c for c in xcat.colnames if c != 'angDist']]
 
 
 def xmatch_skybot(obj, sr=10 / 3600, time=None, col_ra='ra', col_dec='dec', col_id='id'):

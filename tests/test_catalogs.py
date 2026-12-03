@@ -1509,5 +1509,135 @@ class TestFallbackSources:
         assert vsa_module.Vsa.TIMEOUT == original_timeout
 
 
+_FAKE_XMATCH_VOTABLE = '''<?xml version="1.0"?>
+<VOTABLE version="1.3" xmlns="http://www.ivoa.net/xml/VOTable/v1.3">
+<RESOURCE type="results">
+<TABLE>
+<FIELD name="angDist" datatype="double"/>
+<FIELD name="ra" datatype="double"/>
+<FIELD name="dec" datatype="double"/>
+<FIELD name="id" datatype="int"/>
+<FIELD name="RAJ2000" datatype="double"/>
+<FIELD name="DEJ2000" datatype="double"/>
+<FIELD name="gmag" datatype="double"/>
+<DATA><TABLEDATA>
+<TR><TD>0.1</TD><TD>10.0</TD><TD>20.0</TD><TD>1</TD><TD>10.0</TD><TD>20.0</TD><TD>18.5</TD></TR>
+</TABLEDATA></DATA>
+</TABLE>
+</RESOURCE>
+</VOTABLE>'''
+
+
+class TestXmatchObjects:
+    """xmatch_objects is expected to never hang or raise on a CDS XMatch
+    outage: astroquery.xmatch.XMatch's own is_table_available() pre-check
+    issues an untimeoutable request (confirmed in its source and live), so
+    xmatch_objects bypasses it with a raw, timeout-bound POST and falls back
+    to a direct VizieR catalogue fetch plus local match on any failure."""
+
+    def _obj_table(self):
+        obj = Table()
+        obj['ra'] = [10.0]
+        obj['dec'] = [20.0]
+        obj['id'] = [1]
+        return obj
+
+    @pytest.mark.unit
+    def test_uses_cds_result_when_available(self, monkeypatch):
+        captured = {}
+
+        def fake_post(url, data=None, files=None, timeout=None):
+            captured['url'] = url
+            captured['data'] = data
+            captured['files'] = files
+            return _FakeTapResponse(status_code=200, content=_FAKE_XMATCH_VOTABLE.encode())
+
+        monkeypatch.setattr(catalogs.requests, 'post', fake_post)
+
+        xcat = catalogs.xmatch_objects(self._obj_table(), catalog='ps1', sr=3 / 3600, augment_bands=False)
+
+        assert xcat is not None
+        assert list(xcat['angDist']) == [0.1]
+        assert captured['url'] == catalogs._XMATCH_URL
+        assert captured['data']['cat2'] == 'vizier:II/349/ps1'
+        assert captured['data']['colRA1'] == 'ra' and captured['data']['colDec1'] == 'dec'
+        assert abs(captured['data']['distMaxArcsec'] - 3.0) < 1e-9
+        assert 'cat1' in captured['files']
+
+    @pytest.mark.unit
+    def test_falls_back_to_local_match_when_cds_is_unreachable(self, monkeypatch):
+        monkeypatch.setattr(
+            catalogs.requests, 'post',
+            lambda *a, **kw: (_ for _ in ()).throw(requests.exceptions.ConnectTimeout('down')),
+        )
+
+        cat = Table()
+        cat['RAJ2000'] = [10.0]
+        cat['DEJ2000'] = [20.0]
+        cat['gmag'] = [18.5]
+        captured = {}
+
+        def fake_get_cat_vizier(ra0, dec0, sr0, catalog, **kw):
+            captured['catalog'] = catalog
+            captured['sr0'] = sr0
+            return cat
+
+        monkeypatch.setattr(catalogs, 'get_cat_vizier', fake_get_cat_vizier)
+
+        xcat = catalogs.xmatch_objects(self._obj_table(), catalog='ps1', sr=3 / 3600, augment_bands=False)
+
+        assert xcat is not None
+        # CDS's own column order: angDist first, then cat1's columns, then cat2's.
+        assert xcat.colnames == ['angDist', 'ra', 'dec', 'id', 'RAJ2000', 'DEJ2000', 'gmag']
+        assert xcat['angDist'][0] == pytest.approx(0.0, abs=1e-6)  # exact position match, in arcsec
+        assert xcat['gmag'][0] == 18.5
+        assert captured['catalog'] == 'ps1'
+
+    @pytest.mark.unit
+    def test_fallback_supports_multiple_matches_per_source(self, monkeypatch):
+        monkeypatch.setattr(
+            catalogs.requests, 'post',
+            lambda *a, **kw: (_ for _ in ()).throw(requests.exceptions.ConnectTimeout('down')),
+        )
+
+        cat = Table()
+        cat['RAJ2000'] = [10.0, 10.0]
+        cat['DEJ2000'] = [20.0, 20.0 + 1 / 3600]  # both within a 3" radius
+        cat['gmag'] = [18.5, 19.0]
+
+        monkeypatch.setattr(catalogs, 'get_cat_vizier', lambda *a, **kw: cat)
+
+        xcat = catalogs.xmatch_objects(self._obj_table(), catalog='ps1', sr=3 / 3600, augment_bands=False)
+
+        assert xcat is not None
+        assert len(xcat) == 2
+        assert sorted(xcat['gmag'].tolist()) == [18.5, 19.0]
+
+    @pytest.mark.unit
+    def test_returns_none_when_every_source_fails(self, monkeypatch):
+        monkeypatch.setattr(
+            catalogs.requests, 'post',
+            lambda *a, **kw: (_ for _ in ()).throw(requests.exceptions.ConnectTimeout('down')),
+        )
+        monkeypatch.setattr(catalogs, 'get_cat_vizier', lambda *a, **kw: None)
+
+        assert catalogs.xmatch_objects(self._obj_table(), catalog='ps1') is None
+
+    @pytest.mark.unit
+    def test_returns_none_when_no_positions_match_within_radius(self, monkeypatch):
+        monkeypatch.setattr(
+            catalogs.requests, 'post',
+            lambda *a, **kw: (_ for _ in ()).throw(requests.exceptions.ConnectTimeout('down')),
+        )
+
+        cat = Table()
+        cat['RAJ2000'] = [10.1]  # well outside sr
+        cat['DEJ2000'] = [20.1]
+        cat['gmag'] = [18.5]
+        monkeypatch.setattr(catalogs, 'get_cat_vizier', lambda *a, **kw: cat)
+
+        assert catalogs.xmatch_objects(self._obj_table(), catalog='ps1', sr=3 / 3600) is None
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])
