@@ -877,6 +877,41 @@ class TestFallbackDispatch:
         return catalogs.get_cat_vizier(10.0, 20.0, 0.1, catalog, augment_bands=False, **kwargs)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("empty_server", [DEFAULT_SERVER, MIRROR])
+    @pytest.mark.parametrize("error_type", [
+        requests.exceptions.ConnectionError, TableParseError, catalogs.VizierQueryError,
+    ])
+    def test_failed_uncached_retry_does_not_suppress_fallback(self, monkeypatch, empty_server, error_type):
+        """A cached empty result must not survive a failed fresh query."""
+        calls, fallback_calls = [], []
+        monkeypatch.setattr(catalogs, "Vizier", _fake_vizier({}))
+        monkeypatch.setattr(catalogs, "vizier_mirrors", [MIRROR])
+
+        def query(vizier, coord, radius, catalog, cache=True):
+            calls.append((vizier.VIZIER_SERVER, cache))
+            if vizier.VIZIER_SERVER == empty_server and cache:
+                return []
+            raise error_type("Query failed")
+
+        def fallback(ra0, dec0, sr0, **kwargs):
+            fallback_calls.append((ra0, dec0, sr0))
+            return _one_row_cat(1.0, 2.0)
+
+        monkeypatch.setattr(catalogs, "_query_vizier_region", query)
+        monkeypatch.setattr(catalogs, "catalog_fallbacks", {"skymapper": fallback})
+        cat = catalogs.get_cat_vizier(10.0, 20.0, 0.1, "skymapper", augment_bands=False)
+
+        assert cat is not None and cat["RAJ2000"][0] == 1.0
+        assert fallback_calls == [(10.0, 20.0, 0.1)]
+        expected = [(DEFAULT_SERVER, True)]
+        if empty_server == DEFAULT_SERVER:
+            expected.append((DEFAULT_SERVER, False))
+        expected.append((MIRROR, True))
+        if empty_server == MIRROR:
+            expected.append((MIRROR, False))
+        assert calls == expected
+
+    @pytest.mark.unit
     def test_fallback_used_when_mirrors_exhausted(self, monkeypatch):
         def fake_fallback(ra0, dec0, sr0, filters=None, timeout=None, verbose=False):
             cat = Table()
@@ -993,6 +1028,55 @@ class TestFallbackDispatch:
         assert cat is None
         assert fake.calls == [(DEFAULT_SERVER, True),(DEFAULT_SERVER, False)]
 
+    @pytest.mark.unit
+    def test_empty_mirror_answer_tries_next_mirror(self, monkeypatch):
+        """With the default server down, a clean empty answer from a mirror (e.g. a
+        broken copy of the catalogue) is not trusted - the next mirror is tried."""
+        error = requests.exceptions.ConnectionError('Connection reset by peer')
+        second = 'vizier.idia.ac.za'
+        fake = _fake_vizier({DEFAULT_SERVER: error, MIRROR: 'empty', second: 'ok'})
+        monkeypatch.setattr(catalogs, 'Vizier', fake)
+        monkeypatch.setattr(catalogs, 'vizier_mirrors', [MIRROR, second])
+        monkeypatch.setattr(catalogs, 'catalog_fallbacks', {'ps1': lambda *a, **kw: _one_row_cat(1.0, 2.0)})
+
+        cat = catalogs.get_cat_vizier(10.0, 20.0, 0.1, 'ps1', augment_bands=False)
+
+        assert cat is not None and cat['RAJ2000'][0] == 10.0  # real data from the second mirror
+        assert fake.calls == [
+            (DEFAULT_SERVER, True), (MIRROR, True), (MIRROR, False), (second, True)
+        ]
+
+    @pytest.mark.unit
+    def test_empty_mirror_answers_reach_fallback(self, monkeypatch):
+        """With the default server down and every mirror answering empty, the
+        non-VizieR fallback is used."""
+        error = requests.exceptions.ConnectionError('Connection reset by peer')
+        fake = _fake_vizier({DEFAULT_SERVER: error, MIRROR: 'empty'})
+        monkeypatch.setattr(catalogs, 'Vizier', fake)
+        monkeypatch.setattr(catalogs, 'vizier_mirrors', [MIRROR])
+        monkeypatch.setattr(catalogs, 'catalog_fallbacks', {'ps1': lambda *a, **kw: _one_row_cat(1.0, 2.0)})
+
+        cat = catalogs.get_cat_vizier(10.0, 20.0, 0.1, 'ps1', augment_bands=False)
+
+        assert cat is not None and cat['RAJ2000'][0] == 1.0  # fallback stub
+
+    @pytest.mark.unit
+    def test_truncated_flag_survives_filters_and_limit(self, monkeypatch):
+        """The fallback's meta['truncated'] marker reaches the caller even after
+        get_cat_vizier applies filters and trims to the limit."""
+        def fake_fallback(ra0, dec0, sr0, filters=None, timeout=None, verbose=False):
+            cat = Table()
+            cat['RAJ2000'] = [10.0, 10.1, 10.2]
+            cat['DEJ2000'] = [20.0, 20.1, 20.2]
+            cat['rmag'] = [14.0, 16.0, 19.0]
+            cat.meta['truncated'] = True
+            return cat
+
+        cat = self._query(monkeypatch, fake_fallback, filters={'rmag': '<18'}, limit=1)
+
+        assert len(cat) == 1
+        assert cat.meta['truncated'] is True
+
 
 class _FakeResponse:
     """Stand-in for requests.Response, used by the PS1 and SkyMapper fallbacks."""
@@ -1047,6 +1131,67 @@ class TestFallbackSources:
         catalogs._fallback_ps1(10.0, 20.0, 0.1)
 
         assert captured.get('nDetections.gte') == 3
+
+    @staticmethod
+    def _ps1_pages_get(pages, calls, fail_page=None):
+        """Fake requests.get serving MAST CSV pages, `pages` mapping page number to row RAs."""
+        header = (
+            'raMean,decMean,raMeanErr,decMeanErr,'
+            'gMeanPSFMag,gMeanPSFMagErr,rMeanPSFMag,rMeanPSFMagErr,'
+            'iMeanPSFMag,iMeanPSFMagErr,zMeanPSFMag,zMeanPSFMagErr,'
+            'yMeanPSFMag,yMeanPSFMagErr\n'
+        )
+
+        def fake_get(url, params=None, timeout=None):
+            calls.append(dict(params))
+            if params['page'] == fail_page:
+                raise requests.exceptions.ConnectionError('Connection reset by peer')
+            rows = pages.get(params['page'], [])
+            if not rows:
+                return _FakeResponse('')
+            return _FakeResponse(header + ''.join(
+                f'{ra},20.0,0.001,0.001,15,0.01,15,0.01,15,0.01,15,0.01,15,0.01\n' for ra in rows))
+
+        return fake_get
+
+    @pytest.mark.unit
+    def test_fallback_ps1_paginates(self, monkeypatch):
+        """All pages are fetched in stable objID order until a short page is returned."""
+        calls = []
+        monkeypatch.setattr(catalogs, '_MAST_PAGE_SIZE', 2)
+        monkeypatch.setattr(catalogs.requests, 'get',
+                            self._ps1_pages_get({1: [10.0, 10.1], 2: [10.2, 10.3], 3: [10.4]}, calls))
+
+        cat = catalogs._fallback_ps1(10.0, 20.0, 0.1)
+
+        assert list(cat['RAJ2000']) == [10.0, 10.1, 10.2, 10.3, 10.4]
+        assert [c['page'] for c in calls] == [1, 2, 3]
+        assert all(c['pagesize'] == 2 and c['sort_by'] == 'objID' for c in calls)
+        assert 'truncated' not in cat.meta
+
+    @pytest.mark.unit
+    def test_fallback_ps1_failed_later_page_returns_none(self, monkeypatch):
+        """A failure on a later page must not yield a silently partial catalogue."""
+        calls = []
+        monkeypatch.setattr(catalogs, '_MAST_PAGE_SIZE', 2)
+        monkeypatch.setattr(catalogs.requests, 'get',
+                            self._ps1_pages_get({1: [10.0, 10.1]}, calls, fail_page=2))
+
+        assert catalogs._fallback_ps1(10.0, 20.0, 0.1) is None
+
+    @pytest.mark.unit
+    def test_fallback_ps1_stops_at_page_cap(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(catalogs, '_MAST_PAGE_SIZE', 1)
+        monkeypatch.setattr(catalogs, '_MAST_MAX_PAGES', 3)
+        monkeypatch.setattr(catalogs.requests, 'get',
+                            self._ps1_pages_get({p: [10.0 + p / 10] for p in range(1, 10)}, calls))
+
+        cat = catalogs._fallback_ps1(10.0, 20.0, 0.1)
+
+        assert len(cat) == 3
+        assert len(calls) == 3
+        assert cat.meta['truncated'] is True
 
     @pytest.mark.unit
     def test_fallback_ps1_pushes_filter_to_mast_params(self, monkeypatch):
@@ -1399,6 +1544,7 @@ class TestFallbackSources:
 
         assert len(cat) == 2
         assert any('limit' in str(m).lower() for m in messages)
+        assert cat.meta['truncated'] is True
 
     @pytest.mark.unit
     def test_fallback_2mass_maps_columns(self, monkeypatch):
@@ -1509,6 +1655,60 @@ class TestFallbackSources:
         assert vsa_module.Vsa.TIMEOUT == original_timeout
 
 
+class TestMirrorColumnNames:
+    """Test normalization of column names returned by VizieR."""
+
+    @pytest.mark.unit
+    def test_primes_in_column_names_are_sanitized(self, monkeypatch):
+        """astroquery >= 0.4.8 returns APASS columns as r'mag instead of r_mag."""
+        raw = Table()
+        raw['RAJ2000'] = [10.0]
+        raw['DEJ2000'] = [20.0]
+        for band in ['B', 'V']:
+            raw[band + 'mag'] = [15.0]
+            raw['e_' + band + 'mag'] = [0.01]
+        for band in ['g', 'r', 'i']:
+            raw[band + "'mag"] = [15.0]
+            raw['e_' + band + "'mag"] = [0.01]
+
+        monkeypatch.setattr(catalogs, '_query_vizier_region', lambda *args, **kwargs: [raw])
+
+        cat = catalogs.get_cat_vizier(10.0, 20.0, 0.1, 'apass', verbose=False)
+
+        assert not any("'" in _ for _ in cat.colnames)
+        assert {'g_mag', 'r_mag', 'i_mag', 'e_r_mag'}.issubset(cat.colnames)
+        # APASS augmentation relies on the sanitized names
+        assert 'Rmag' in cat.colnames
+
+
+class TestAugmentGaiaDR3:
+    """Test Gaia DR3 augmentation."""
+
+    @pytest.mark.unit
+    def test_magnitude_errors_from_flux_errors(self):
+        cat = Table()
+        cat['Gmag'] = [15.0]
+        cat['BPmag'] = [15.3]
+        cat['RPmag'] = [14.6]
+        for flux in ['FG', 'FBP', 'FRP']:
+            cat[flux] = [1000.0]
+            cat['e_' + flux] = [10.0]
+
+        catalogs.augment_cat_bands(cat, catalog='gaiadr3', verbose=False)
+
+        for band in ['G', 'BP', 'RP']:
+            assert cat['e_' + band + 'mag'][0] == pytest.approx(2.5 / np.log(10) * 0.01)
+
+    @pytest.mark.unit
+    def test_missing_flux_columns_handled(self):
+        cat = Table()
+        cat['Gmag'] = [15.0]
+
+        result = catalogs.augment_cat_bands(cat, catalog='gaiadr3', verbose=False)
+
+        assert result.colnames == ['Gmag']
+
+
 _FAKE_XMATCH_VOTABLE = '''<?xml version="1.0"?>
 <VOTABLE version="1.3" xmlns="http://www.ivoa.net/xml/VOTable/v1.3">
 <RESOURCE type="results">
@@ -1565,6 +1765,12 @@ class TestXmatchObjects:
         assert 'cat1' in captured['files']
 
     @pytest.mark.unit
+    def test_uses_the_modern_cds_domain(self):
+        """The legacy u-strasbg.fr domain drops large uploads (confirmed by
+        a real CDS outage); make sure we never regress to it."""
+        assert catalogs._XMATCH_URL == 'https://cdsxmatch.cds.unistra.fr/xmatch/api/v1/sync'
+
+    @pytest.mark.unit
     def test_falls_back_to_local_match_when_cds_is_unreachable(self, monkeypatch):
         monkeypatch.setattr(
             catalogs.requests, 'post',
@@ -1584,7 +1790,8 @@ class TestXmatchObjects:
 
         monkeypatch.setattr(catalogs, 'get_cat_vizier', fake_get_cat_vizier)
 
-        xcat = catalogs.xmatch_objects(self._obj_table(), catalog='ps1', sr=3 / 3600, augment_bands=False)
+        with pytest.warns(UserWarning, match='XMatch query failed'):
+            xcat = catalogs.xmatch_objects(self._obj_table(), catalog='ps1', sr=3 / 3600, augment_bands=False)
 
         assert xcat is not None
         # CDS's own column order: angDist first, then cat1's columns, then cat2's.
@@ -1607,7 +1814,8 @@ class TestXmatchObjects:
 
         monkeypatch.setattr(catalogs, 'get_cat_vizier', lambda *a, **kw: cat)
 
-        xcat = catalogs.xmatch_objects(self._obj_table(), catalog='ps1', sr=3 / 3600, augment_bands=False)
+        with pytest.warns(UserWarning):
+            xcat = catalogs.xmatch_objects(self._obj_table(), catalog='ps1', sr=3 / 3600, augment_bands=False)
 
         assert xcat is not None
         assert len(xcat) == 2
@@ -1621,7 +1829,8 @@ class TestXmatchObjects:
         )
         monkeypatch.setattr(catalogs, 'get_cat_vizier', lambda *a, **kw: None)
 
-        assert catalogs.xmatch_objects(self._obj_table(), catalog='ps1') is None
+        with pytest.warns(UserWarning):
+            assert catalogs.xmatch_objects(self._obj_table(), catalog='ps1') is None
 
     @pytest.mark.unit
     def test_returns_none_when_no_positions_match_within_radius(self, monkeypatch):
@@ -1636,7 +1845,67 @@ class TestXmatchObjects:
         cat['gmag'] = [18.5]
         monkeypatch.setattr(catalogs, 'get_cat_vizier', lambda *a, **kw: cat)
 
-        assert catalogs.xmatch_objects(self._obj_table(), catalog='ps1', sr=3 / 3600) is None
+        with pytest.warns(UserWarning):
+            assert catalogs.xmatch_objects(self._obj_table(), catalog='ps1', sr=3 / 3600) is None
+
+    @pytest.mark.unit
+    def test_missing_coordinate_column_raises(self):
+        """Wrong arguments are not hidden as a service failure."""
+        with pytest.raises(KeyError, match='RA'):
+            catalogs.xmatch_objects(self._obj_table(), 'ps1', col_ra='RA')
+
+    @pytest.mark.unit
+    def test_primes_in_column_names_are_sanitized(self, monkeypatch):
+        """astroquery >= 0.4.8 returns some VizieR columns (e.g. APASS) with
+        their original un-sanitized names like r'mag instead of r_mag."""
+        votable = '''<?xml version="1.0"?>
+<VOTABLE version="1.3" xmlns="http://www.ivoa.net/xml/VOTable/v1.3">
+<RESOURCE type="results">
+<TABLE>
+<FIELD name="angDist" datatype="double"/>
+<FIELD name="r'mag" datatype="double"/>
+<DATA><TABLEDATA>
+<TR><TD>0.1</TD><TD>15.0</TD></TR>
+</TABLEDATA></DATA>
+</TABLE>
+</RESOURCE>
+</VOTABLE>'''
+        monkeypatch.setattr(
+            catalogs.requests, 'post',
+            lambda *a, **kw: _FakeTapResponse(status_code=200, content=votable.encode()),
+        )
+
+        xcat = catalogs.xmatch_objects(self._obj_table(), catalog='apass', augment_bands=False)
+
+        assert xcat.colnames == ['angDist', 'r_mag']
+
+
+class TestXmatchSkybot:
+    """Test handling of unusable SkyBoT replies."""
+
+    def _obj(self):
+        obj = Table()
+        obj['ra'] = [10.0, 10.01]
+        obj['dec'] = [20.0, 20.01]
+        obj['id'] = [1, 2]
+        return obj
+
+    @pytest.mark.unit
+    def test_unparseable_reply(self, monkeypatch):
+        def cone_search(*args, **kwargs):
+            raise ValueError('No table found')
+
+        monkeypatch.setattr(catalogs.Skybot, 'cone_search', cone_search)
+
+        assert catalogs.xmatch_skybot(self._obj(), time='2026-09-26T00:00:00') is None
+
+    @pytest.mark.unit
+    def test_reply_without_coordinates(self, monkeypatch):
+        reply = Table()
+        reply['Name'] = ['flag']
+        monkeypatch.setattr(catalogs.Skybot, 'cone_search', lambda *args, **kwargs: reply)
+
+        assert catalogs.xmatch_skybot(self._obj(), time='2026-09-26T00:00:00') is None
 
 
 if __name__ == '__main__':

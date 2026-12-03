@@ -8,6 +8,30 @@ releases up to 0.4.0 are only available in the
 
 ### Added
 
+- `subtraction.run_hotpants(check_stamps=True)` checks after the run that the
+  kernel sum agrees with the median image to template flux ratio of isolated
+  stars. If it does not, the stamp that deviates most in the same direction
+  (typically a star saturated or non-linear in the template, e.g. in
+  Pan-STARRS stacks, which HOTPANTS keeps as its noise is large) is masked in
+  the template and HOTPANTS is run again. Masked regions are set to the fill
+  value in the difference images, and their number is stored in `NSTMASK`.
+
+- `photometry_background.estimate_noise_excess()` measures the ratio of the
+  actual noise of aperture (or PSF-weighted, `optimal=True`) sums to the one
+  predicted by a noise map the same way as `measure_objects()` does, from
+  apertures at random unmasked positions. It
+  quantifies the noise correlation of resampled, stacked and difference
+  images, which makes aperture errors and limits too optimistic, and is meant
+  to scale the noise maps passed to `measure_objects()`. With `measure=`, the
+  excess is measured by running the photometry routine itself on a grid of
+  empty positions, so that the noise of the local background annulus (and of
+  any other step it does) is included too.
+- `measure_objects()` and `measure_objects_sep()` accept a `bg_err` background
+  noise map (or scalar). It defines `bg_fluxerr` instead of the global
+  background RMS model (also when `bg` and `err` are both given, where
+  `bg_fluxerr` was 0), and is the base of the noise map built when `err` is
+  None.
+
 - `catalogs.get_cat_vizier()` now falls back to a non-VizieR source (MAST,
   ESA Gaia archive, SkyMapper TAP, IRSA, VISTA Science Archive) for `ps1`,
   `gaiaedr3`, `gaiadr3syn`, `skymapper`, `2mass` and `vhs` when VizieR never
@@ -32,6 +56,34 @@ releases up to 0.4.0 are only available in the
 
 ### Changed
 
+- `measure_objects()` and `measure_objects_sep()` include the noise of the local
+  background estimated in the `bkgann` annulus in `fluxerr` and `bg_fluxerr`,
+  and report it in the new `bg_local_err` column. It is predicted from the
+  noise map and scaled for the estimator (~2.5x the noise of the mean for the
+  default `'mode'`), and was missing before: for a 5-7 FWHM annulus the flux
+  errors of faint objects were too small by ~12% with the mode, and by up to
+  ~50% for narrow annuli. Groups of grouped optimal extraction fit their own
+  background and do not get it.
+- sep-x 1.5.4 or newer is now required (`sep-x>=1.5.4`). Version 1.5.3 fixed
+  the missing noise of the sigma-clipped annulus background in the flux errors
+  of `sum_circle()` and `sum_circle_optimal()` with `bkgann`, used by
+  `get_objects_sep()` and `measure_objects_sep()`. Version 1.5.4 propagates
+  aperture sum errors with squared pixel overlap weights, like photutils 3.1.
+- Aperture flux errors use the variance of the overlap-weighted sum,
+  `sum(w**2 * err**2)`, in all places: `bg_fluxerr` is now propagated by
+  photutils or SEP themselves, consistently with `fluxerr`, and
+  `estimate_noise_excess()` predicts the noise the same way, so it is ~1 for
+  white noise (it was ~0.94-0.97 with linear weights `w`). With photutils
+  older than 3.1, `measure_objects()` still uses linear weights, overestimating
+  the flux errors by a few percent.
+- `measure_objects_sep()` now treats `err` as the full per-pixel noise, like
+  `measure_objects()`: `gain` only adds the source Poisson noise when the noise
+  map is built automatically (`err=None`) and is no longer passed to SEP. A
+  user-supplied `err` that already contains source noise (e.g. a difference
+  image noise map) is no longer counted twice, and `gain=None` no longer means
+  gain 1 for aperture and optimal extraction.
+- Python 3.11 or newer is now required (`requires-python` raised from 3.8),
+  matching the actual floor already set by the `photutils>=2.2` dependency.
 - `get_objects_sep()` defaults to `r0=0` (no detection smoothing, as in
   `get_objects_sextractor()`) instead of `r0=0.5`. `r0=None` smooths with a
   kernel of sigma `0.8 * FWHM / 2.355` when `fwhm` is numeric or callable
@@ -65,10 +117,37 @@ releases up to 0.4.0 are only available in the
 
 ### Fixed
 
+- APASS band conversions in `get_cat_vizier()` and `xmatch_objects()` were
+  silently skipped since astroquery 0.4.8, which returns the original column
+  names like `r'mag`; primes are now replaced, giving `r_mag` as before.
+- `augment_cat_bands()` derives `e_Gmag`, `e_BPmag` and `e_RPmag` for
+  `gaiadr3` from flux errors when a VizieR mirror does not provide them.
+- `xmatch_objects()` returns None with a warning when CDS XMatch fails,
+  instead of raising, and uses the `https://cdsxmatch.cds.unistra.fr` URL
+  instead of astroquery's legacy one, which drops large uploads.
+  `xmatch_skybot()` returns None on replies that are not usable tables.
+- `subtraction.run_zogy()` ignores matched objects with zero or non-finite
+  magnitude errors when estimating the initial template flux scale (they
+  crashed the robust fit), and starts from 1 if the scale is still unusable.
+- ZPN-SIP fits (`astrometry_wcs.fit_wcs_from_points()` with a ZPN projection
+  and `sip_degree`) keep CRPIX fixed. Moving the projection center is nearly
+  degenerate with quadratic SIP terms on small fields, so CRPIX used to drift
+  thousands of pixels outside the image, leaving an ill-conditioned SIP fit
+  with platform-dependent results (e.g. 0.02-0.08" residuals on exact data,
+  0.003" now).
 - `get_objects_sep(fwhm=True)` returned an empty table when every detection
   was flagged (e.g. all deblended in a crowded field): the FWHM estimate was
   NaN, and so were the apertures and fluxes. It now falls back to flagged
   objects, and without any FWHM estimate proceeds with pixel apertures.
+- `get_cat_vizier()` no longer trusts an empty answer from a VizieR mirror
+  when the default server is down: mirrors may hold incomplete or broken
+  copies of a catalogue (e.g. CfA for Gaia DR3), so the next mirror and then
+  the non-VizieR fallback are tried. An empty answer from the default server
+  is still trusted.
+- The MAST Pan-STARRS fallback now fetches all result pages instead of only
+  the first 50000 rows. A fallback result that hits a service row cap (MAST
+  pages, SkyMapper rows) is now marked with `meta['truncated'] = True`, not
+  only reported in verbose mode.
 
 ## 0.5.0 - 2026-10-31
 

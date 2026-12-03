@@ -225,6 +225,12 @@ def refine_astrometry(
     # Simple wrapper around print for logging in verbose mode only
     log = (verbose if callable(verbose) else print) if verbose else lambda *args, **kwargs: None
 
+    if method not in ('quadhash', 'scamp', 'astropy', 'astrometrynet'):
+        raise ValueError(
+            "method must be one of 'quadhash', 'scamp', 'astropy' or 'astrometrynet', "
+            "not '%s'" % method
+        )
+
     log(
         'Astrometric refinement using %.1f arcsec radius, %s matching and %s WCS fitting'
         % (sr * 3600, 'photometric' if use_photometry else 'simple positional', method)
@@ -415,6 +421,10 @@ def _refine_astrometry_iterative(
             wcs = astrometry.refine_wcs_simple(
                 obj, cat, order=order, sr=sr, match=True, method=method, verbose=verbose, **kwargs
             )
+
+        if wcs is None:
+            log('WCS fitting failed, cannot refine WCS')
+            return None
 
         if update:
             obj['ra'], obj['dec'] = wcs.all_pix2world(obj['x'], obj['y'], 0)

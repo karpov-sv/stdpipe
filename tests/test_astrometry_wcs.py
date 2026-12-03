@@ -7,6 +7,7 @@ and the fit_wcs_from_points dispatcher.
 
 import pytest
 import numpy as np
+from astropy.io import fits
 from astropy.wcs import WCS
 from astropy.wcs.wcs import Sip
 from astropy.coordinates import SkyCoord
@@ -184,7 +185,8 @@ class TestFitZPNSIP:
         w_init.wcs.ctype = ['RA---ZPN', 'DEC--ZPN']
 
         # ZPN-only fit
-        wcs_zpn, _ = fit_zpn_wcs_from_points(xy, sky, w_init, pv_deg=5)
+        # CRPIX fixed when SIP follows, as in fit_wcs_from_points()
+        wcs_zpn, _ = fit_zpn_wcs_from_points(xy, sky, w_init, pv_deg=5, fit_crpix=False)
         ra1, dec1 = wcs_zpn.all_pix2world(x, y, 0)
         sep_zpn = SkyCoord(ra1, dec1, unit='deg').separation(sky).arcsec
 
@@ -230,7 +232,8 @@ class TestFitZPNSIP:
         w_init = zpn_sip_wcs.deepcopy()
         w_init.sip = None
         w_init.wcs.ctype = ['RA---ZPN', 'DEC--ZPN']
-        wcs_zpn, _ = fit_zpn_wcs_from_points(xy, sky, w_init, pv_deg=5)
+        # CRPIX fixed when SIP follows, as in fit_wcs_from_points()
+        wcs_zpn, _ = fit_zpn_wcs_from_points(xy, sky, w_init, pv_deg=5, fit_crpix=False)
 
         seps = {}
         for order in [2, 3]:
@@ -239,8 +242,11 @@ class TestFitZPNSIP:
             sep = SkyCoord(ra, dec, unit='deg').separation(sky).arcsec
             seps[order] = np.median(sep)
 
-        # Order 3 should be at least as good as order 2
-        assert seps[3] <= seps[2] * 1.1, (
+        # Noiseless data: both orders reach the floor set by the PV/SIP
+        # alternation convergence tolerance (a few mas), where their ordering
+        # is arbitrary, so only require order 3 not to be worse above it.
+        assert seps[2] < 0.01, f"SIP2 median residual {seps[2]:.4f}\" > 0.01\""
+        assert seps[3] <= max(seps[2] * 1.1, 0.01), (
             f"SIP3 ({seps[3]:.4f}\") worse than SIP2 ({seps[2]:.4f}\")"
         )
 
@@ -252,7 +258,8 @@ class TestFitZPNSIP:
         w_init = zpn_sip_wcs.deepcopy()
         w_init.sip = None
         w_init.wcs.ctype = ['RA---ZPN', 'DEC--ZPN']
-        wcs_zpn, _ = fit_zpn_wcs_from_points(xy, sky, w_init, pv_deg=5)
+        # CRPIX fixed when SIP follows, as in fit_wcs_from_points()
+        wcs_zpn, _ = fit_zpn_wcs_from_points(xy, sky, w_init, pv_deg=5, fit_crpix=False)
 
         seps = {}
         for n_iter in [1, 3, 5]:
@@ -376,6 +383,35 @@ class TestFitWCSFromPoints:
         assert 'TAN' in wcs_fit.wcs.ctype[0]
         assert '-SIP' in wcs_fit.wcs.ctype[0]
 
+    @pytest.mark.parametrize("sip_degree", [0, 2])
+    @pytest.mark.parametrize("form", ["cdelt", "pc", "crota"])
+    def test_tan_init_without_cd(self, tan_wcs, form, sip_degree):
+        """Initial WCS given by CDELT, CDELT + PC or CDELT + CROTA (which has
+        neither PC nor CD) is folded to CD, both for the robust SIP fitter and
+        for astropy's fitter (sip_degree=0)."""
+        x, y, sky = _generate_stars(tan_wcs, n=100)
+
+        hdr = fits.Header({
+            'NAXIS': 2, 'NAXIS1': 1024, 'NAXIS2': 1024,
+            'CTYPE1': 'RA---TAN', 'CTYPE2': 'DEC--TAN',
+            'CRVAL1': 180.0, 'CRVAL2': 45.0, 'CRPIX1': 513.0, 'CRPIX2': 513.0,
+            'CDELT1': -3.3e-4, 'CDELT2': 3.3e-4,
+        })
+        if form == 'pc':
+            hdr.update({'PC1_1': 1.0, 'PC1_2': 0.0, 'PC2_1': 0.0, 'PC2_2': 1.0})
+        elif form == 'crota':
+            hdr['CROTA2'] = 0.0
+        init = WCS(hdr)
+        assert not init.wcs.has_cd()
+
+        wcs_fit = fit_wcs_from_points([x, y], sky, projection=init, sip_degree=sip_degree)
+
+        assert ('-SIP' in wcs_fit.wcs.ctype[0]) == (sip_degree > 0)
+        assert not init.wcs.has_cd()  # input WCS is not modified
+        ra, dec = wcs_fit.all_pix2world(x, y, 0)
+        sep = sky.separation(SkyCoord(ra, dec, unit='deg')).arcsec
+        assert np.max(sep) < 0.01
+
     def test_tan_no_sip(self, tan_wcs):
         """TAN without SIP goes through astropy's fitter."""
         x, y, sky = _generate_stars(tan_wcs, n=100)
@@ -426,7 +462,7 @@ class TestRoundTrip:
         w_init.sip = None
         w_init.wcs.ctype = ['RA---ZPN', 'DEC--ZPN']
 
-        wcs_zpn, _ = fit_zpn_wcs_from_points(xy, sky, w_init, pv_deg=5)
+        wcs_zpn, _ = fit_zpn_wcs_from_points(xy, sky, w_init, pv_deg=5, fit_crpix=False)
         wcs_sip = _fit_zpn_sip(wcs_zpn, xy, sky, sip_degree=2, pv_deg=5)
 
         # Forward: pix → sky

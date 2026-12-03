@@ -22,6 +22,7 @@ from . import astrometry
 catalogs = {
     'ps1': {'vizier': 'II/349/ps1', 'name': 'PanSTARRS DR1'},
     'gaiadr2': {'vizier': 'I/345/gaia2', 'name': 'Gaia DR2', 'extra': ['E(BR/RP)']},
+    'gaiadr3': {'vizier': 'I/355/gaiadr3', 'name': 'Gaia DR3'},
     'gaiaedr3': {'vizier': 'I/350/gaiaedr3', 'name': 'Gaia EDR3'},
     'gaiadr3syn': {
         'vizier': 'I/360/syntphot',
@@ -151,13 +152,13 @@ def _augment_ps1(cat, verbose=False):
     try:
         log("Augmenting the catalogue with Johnson-Cousins photometry using PS1 mags")
 
-        # Alternative PS1 transfromation from https://arxiv.org/pdf/1706.06147.pdf, Stetson, seems better with Landolt than official one
+        # Alternative PS1 transfromation from https://scixplorer.org/abs/2018BlgAJ..28....3K, Stetson, seems better with Landolt than official one
         # cat['B'] = cat['gmag'] + 0.199 + 0.540*(cat['gmag'] - cat['rmag']) + 0.016*(cat['gmag'] - cat['rmag'])**2
         # cat['V'] = cat['gmag'] - 0.020 - 0.498*(cat['gmag'] - cat['rmag']) - 0.008*(cat['gmag'] - cat['rmag'])**2
         # cat['R'] = cat['rmag'] - 0.163 - 0.086*(cat['gmag'] - cat['rmag']) - 0.061*(cat['gmag'] - cat['rmag'])**2
         # cat['I'] = cat['imag'] - 0.387 - 0.123*(cat['gmag'] - cat['rmag']) - 0.034*(cat['gmag'] - cat['rmag'])**2
 
-        # My own fit on Landolt+Stetson standards from https://arxiv.org/pdf/2205.06186.pdf
+        # My own fit on Landolt+Stetson standards from https://scixplorer.org/abs/2022A%26A...664A.109P
         pB1, pB2 = (
             [
                 0.10339527794499666,
@@ -249,7 +250,7 @@ def _augment_ps1(cat, verbose=False):
         cat['good'] &= (cat['rmag'] - cat['imag'] > -0.5) & (cat['rmag'] - cat['imag'] < 2.0)
         cat['good'] &= (cat['imag'] - cat['zmag'] > -0.5) & (cat['imag'] - cat['zmag'] < 1.0)
 
-        # to SDSS, zero points and color terms from https://arxiv.org/pdf/1203.0297.pdf
+        # to SDSS, zero points and color terms from https://scixplorer.org/abs/2012ApJ...750...99T
         cat['g_SDSS'] = (
             cat['gmag']
             + 0.013
@@ -550,6 +551,22 @@ def _augment_apass(cat, verbose=False):
         log(f"Warning: Missing required column for APASS augmentation: {e}")
 
 
+def _augment_gaiadr3(cat, verbose=False):
+    """Augment Gaia DR3 catalog with magnitude errors.
+
+    VizieR I/355/gaiadr3 provides only flux errors, while its magnitudes are the
+    same as in Gaia EDR3 (I/350/gaiaedr3), which also provides e_Gmag etc.
+    """
+    log = (verbose if callable(verbose) else print) if verbose else lambda *args, **kwargs: None
+    try:
+        for band, flux in [('G', 'FG'), ('BP', 'FBP'), ('RP', 'FRP')]:
+            if 'e_' + band + 'mag' not in cat.colnames:
+                cat['e_' + band + 'mag'] = 2.5 / np.log(10) * cat['e_' + flux] / cat[flux]
+
+    except KeyError as e:
+        log(f"Warning: Missing required column for Gaia DR3 augmentation: {e}")
+
+
 def _augment_gaiadr3syn(cat, verbose=False):
     """Augment Gaia DR3 Synthetic Photometry catalog with additional bands."""
     log = (verbose if callable(verbose) else print) if verbose else lambda *args, **kwargs: None
@@ -561,7 +578,7 @@ def _augment_gaiadr3syn(cat, verbose=False):
         log("Converting the catalogue Sloan magnitudes to Pan-STARRS ones")
 
         # umag, gmag, rmag, imag and zmag are Sloan ugriz magnitudes! Let's get PS1 ones instead
-        # Fits are based on clean Landolt sample from https://arxiv.org/pdf/2205.06186
+        # Fits are based on clean Landolt sample from https://scixplorer.org/abs/2022A%26A...664A.109P
         pg = [-0.030414391501015867, -0.09960002492299584, -0.002910024005294562]
         pr = [-0.009566553708653305, 0.014924591443344211, -0.003928147919030857]
         pi = [-0.010802807724098494, 0.01124900218746879, 0.01274293783734852]
@@ -630,7 +647,7 @@ def _augment_vhs(cat, verbose=False):
                     f"their magnitudes are left uncorrected for the {a}-{b} colour term")
             return np.nan_to_num(term, nan=0.0)
 
-        # VISTA to 2MASS equations from https://ui.adsabs.harvard.edu/abs/2013A%26A...552A.101S
+        # VISTA to 2MASS equations from https://scixplorer.org/abs/2013A%26A...552A.101S
         cat['Jmag'] += color_term('Jap3', 'Hap3', 0.070)
         cat['Hmag'] += color_term('Hap3', 'Ksap3', -0.035)
         cat['Ksmag'] += color_term('Jap3', 'Ksap3', -0.011)
@@ -649,7 +666,7 @@ def augment_cat_bands(cat, catalog=None, verbose=False):
         Input catalog to augment. Modified in-place.
     catalog : str, optional
         Catalog type. Magnitude conversions are defined for 'ps1', 'atlas',
-        'gaiadr2', 'skymapper', 'apass', 'gaiadr3syn', 'sdss', '2mass' and 'vhs';
+        'gaiadr2', 'gaiadr3', 'skymapper', 'apass', 'gaiadr3syn', 'sdss', '2mass' and 'vhs';
         other catalogues known to :data:`catalogs` (e.g. 'gaiaedr3', 'usnob1',
         'gsc', 'vsx') are returned unchanged. If None, auto-detect from columns.
     verbose : bool or callable, optional
@@ -680,6 +697,8 @@ def augment_cat_bands(cat, catalog=None, verbose=False):
         _augment_skymapper(cat, verbose=verbose)
     elif catalog == 'apass':
         _augment_apass(cat, verbose=verbose)
+    elif catalog == 'gaiadr3':
+        _augment_gaiadr3(cat, verbose=verbose)
     elif catalog == 'gaiadr3syn':
         _augment_gaiadr3syn(cat, verbose=verbose)
     elif catalog == 'sdss':
@@ -703,7 +722,8 @@ def augment_cat_bands(cat, catalog=None, verbose=False):
 # VizieR servers tried, in order, when the default one (astroquery.vizier.conf.server) fails.
 # Mirrors may lack data for some catalogues and then report QUERY_STATUS="ERROR" (e.g. CfA has
 # no Gaia DR3 synthetic photometry, IDIA lacks PS1, Gaia DR2/EDR3, ATLAS-RefCat2, SkyMapper, VHS),
-# so the next one is tried in that case
+# or answer cleanly with no rows (e.g. CfA for I/355/gaiadr3), so the next one is tried in
+# both cases. Only an empty answer from the default server is trusted as an empty field
 vizier_mirrors = ['vizier.cfa.harvard.edu', 'vizier.idia.ac.za']
 
 
@@ -791,9 +811,11 @@ def _adql_conditions(column, expr):
     empty list if ``expr`` cannot be translated."""
     return [f"{column} {_ADQL_OPS.get(op, op)} {value}" for op, value in _parse_filter(expr) or []]
 
-# Fixed-size page/row caps for fallbacks without cursor-based pagination; a hit
-# result silently truncates coverage, so it is checked for and logged.
+# Page size and maximal number of pages for the paginated MAST fallback, and
+# the row cap for the SkyMapper one. Hitting a cap truncates coverage, so it is
+# logged and flagged as ``meta['truncated'] = True`` in the returned catalogue.
 _MAST_PAGE_SIZE = 50000
+_MAST_MAX_PAGES = 20
 _SKYMAPPER_ROW_LIMIT = 100000
 
 
@@ -957,26 +979,39 @@ def _fallback_ps1(ra0, dec0, sr0, filters=None, timeout=(10, 60), verbose=False)
                 # MAST encodes a missing value as -999
                 params.setdefault(f'{mast_col}.gt', '0')
 
+    # Sorting by the unique objID keeps page offsets stable between requests
+    params['sort_by'] = 'objID'
+
+    pages = []
+    truncated = False
     try:
         log('Trying MAST PanSTARRS DR1 mean-object API as a fallback')
-        r = requests.get(
-            'https://catalogs.mast.stsci.edu/api/v0.1/panstarrs/dr1/mean.csv',
-            params=params,
-            timeout=timeout,
-        )
-        r.raise_for_status()
-        if not r.text.strip():
-            return None
-        raw = Table.read(io.BytesIO(r.content), format='ascii.csv')
+        for page in range(1, _MAST_MAX_PAGES + 1):
+            r = requests.get(
+                'https://catalogs.mast.stsci.edu/api/v0.1/panstarrs/dr1/mean.csv',
+                params=dict(params, page=page),
+                timeout=timeout,
+            )
+            r.raise_for_status()
+            if not r.text.strip():
+                break
+            raw = Table.read(io.BytesIO(r.content), format='ascii.csv')
+            if len(raw):
+                pages.append(raw)
+            if len(raw) < params['pagesize']:
+                break
+        else:
+            truncated = True
+            log(f"Warning: MAST PanSTARRS DR1 fallback hit the {_MAST_MAX_PAGES}-page limit, results may be incomplete")
     except Exception as e:
+        # Never return a partial catalogue if a later page fails
         log('MAST PanSTARRS fallback failed:', str(e)[:200])
         return None
 
-    if not len(raw):
+    if not pages:
         return None
 
-    if len(raw) >= params['pagesize']:
-        log(f"Warning: MAST PanSTARRS DR1 fallback hit the {params['pagesize']}-row page limit, results may be incomplete")
+    raw = vstack(pages, metadata_conflicts='silent') if len(pages) > 1 else pages[0]
 
     cat = Table()
     cat['RAJ2000'] = raw['raMean']
@@ -992,6 +1027,8 @@ def _fallback_ps1(ra0, dec0, sr0, filters=None, timeout=(10, 60), verbose=False)
         cat['e_' + band + 'mag'] = np.ma.masked_equal(magerr, -999.0)
 
     cat.meta['source'] = 'MAST PanSTARRS DR1 mean-object API (fallback)'
+    if truncated:
+        cat.meta['truncated'] = True
     return cat
 
 
@@ -1163,7 +1200,8 @@ def _fallback_skymapper(ra0, dec0, sr0, filters=None, timeout=(10, 60), verbose=
     if not len(raw):
         return None
 
-    if len(raw) >= _SKYMAPPER_ROW_LIMIT:
+    truncated = len(raw) >= _SKYMAPPER_ROW_LIMIT
+    if truncated:
         log(f"Warning: SkyMapper TAP fallback hit the {_SKYMAPPER_ROW_LIMIT}-row limit, results may be incomplete")
 
     cat = Table()
@@ -1181,6 +1219,8 @@ def _fallback_skymapper(ra0, dec0, sr0, filters=None, timeout=(10, 60), verbose=
         cat['e_' + band + 'PSF'] = _coerce_numeric(raw['e_' + band + '_psf'])
 
     cat.meta['source'] = 'SkyMapper TAP service (fallback)'
+    if truncated:
+        cat.meta['truncated'] = True
     return cat
 
 
@@ -1293,6 +1333,18 @@ catalog_fallbacks = {
 }
 
 
+def _sanitize_column_names(cat):
+    """Replace primes in column names (e.g. APASS ``r'mag`` -> ``r_mag``) in place.
+
+    astroquery >= 0.4.8 returns VizieR columns under their original names
+    instead of the sanitized VOTable IDs, so the primes are kept whatever
+    server answers, while the band conversions expect the sanitized names.
+    """
+    for colname in cat.colnames:
+        if "'" in colname:
+            cat.rename_column(colname, colname.replace("'", '_'))
+
+
 def get_cat_vizier(
     ra0,
     dec0,
@@ -1331,12 +1383,16 @@ def get_cat_vizier(
     failure and is not retried elsewhere: it is only re-queried once on the same
     server, bypassing the cache.
 
-    If VizieR never managed to answer at all, and ``catalog`` is one of ``ps1``,
-    ``gaiaedr3``, ``gaiadr3syn``, ``skymapper``, ``2mass`` or ``vhs``, the
-    catalogue is instead fetched from a dedicated non-VizieR mirror (MAST, the
-    ESA Gaia archive, the SkyMapper TAP service, IRSA, or the VISTA Science
-    Archive, respectively) and reshaped into the VizieR format. A confirmed
-    empty result is trusted as is and never triggers this fallback.
+    If the default VizieR server fails and none of the mirrors returns any data,
+    and ``catalog`` is one of ``ps1``, ``gaiaedr3``, ``gaiadr3syn``, ``skymapper``,
+    ``2mass`` or ``vhs``, the catalogue is instead fetched from a dedicated
+    non-VizieR mirror (MAST, the ESA Gaia archive, the SkyMapper TAP service,
+    IRSA, or the VISTA Science Archive, respectively) and reshaped into the
+    VizieR format. An empty result confirmed by the default server is trusted
+    as is and never triggers this fallback; an empty answer from a mirror is
+    not, as mirrors may hold incomplete copies of a catalogue. A fallback result
+    is marked with ``meta['source']``, and with ``meta['truncated'] = True`` if
+    the fallback service row cap was reached and the catalogue may be incomplete.
 
     Parameters
     ----------
@@ -1415,9 +1471,17 @@ def get_cat_vizier(
             if not cats or not len(cats) == 1:
                 # Possibly a stale cached answer - re-query the same server
                 cats = _query_vizier_region(vizier, coord, sr0 * u.deg, vizier_id, cache=False)
+            if not cats and server is not None:
+                # An empty answer from a mirror is not trusted: mirrors may hold
+                # incomplete or broken copies of a catalogue and still answer cleanly
+                log('VizieR mirror', server, 'returned no data for', vizier_id)
+                cats = None
+                continue
             break
         except (requests.exceptions.RequestException, TableParseError, VizierQueryError) as e:
             # Network-level failure, an unparseable response, or an error reported by the server - try the next server
+            # A failed uncached retry must discard the preceding cached result.
+            cats = None
             log('VizieR query failed on', vizier.VIZIER_SERVER, ':', str(e)[:200])
     else:
         log('All VizieR servers failed, cannot get catalogue', catalog)
@@ -1425,6 +1489,8 @@ def get_cat_vizier(
     if cats and len(cats) == 1:
         cat = cats[0]
         cat.meta['name'] = name
+
+        _sanitize_column_names(cat)
     else:
         log('Error requesting catalogue', catalog, 'from VizieR')
         if cats is not None:
@@ -1476,7 +1542,7 @@ def get_cat_vizier(
     return cat
 
 
-_XMATCH_URL = 'http://cdsxmatch.u-strasbg.fr/xmatch/api/v1/sync'
+_XMATCH_URL = 'https://cdsxmatch.cds.unistra.fr/xmatch/api/v1/sync'
 
 
 def xmatch_objects(
@@ -1521,10 +1587,16 @@ def xmatch_objects(
     else:
         vizier_id = catalog
 
+    for col in (col_ra, col_dec):
+        if col not in obj.colnames:
+            raise KeyError(f"Column {col} not found in the object list")
+
     xcat = None
     try:
         xcat = _xmatch_objects_cds(obj, vizier_id, sr, col_ra, col_dec, timeout=timeout)
+        _sanitize_column_names(xcat)
     except Exception as e:
+        warnings.warn(f"CDS XMatch query failed for catalogue {catalog}: {e}")
         log('CDS XMatch failed:', str(e)[:200])
 
     if xcat is None:
@@ -1640,11 +1712,15 @@ def xmatch_skybot(obj, sr=10 / 3600, time=None, col_ra='ra', col_dec='dec', col_
         xcat = Skybot.cone_search(
             SkyCoord(ra0, dec0, unit='deg'), (sr0 + 2.0 * sr) * u.deg, Time(time)
         )
-    except (RuntimeError, KeyError, ConnectionError, OSError):
-        # Nothing found in SkyBot
+    except (RuntimeError, KeyError, ValueError, ConnectionError, OSError):
+        # Nothing found in SkyBot, or its reply is not a VOTable ("No table found")
         return None
 
     if xcat is None or len(xcat) == 0:
+        return None
+
+    if 'RA' not in xcat.colnames or 'DEC' not in xcat.colnames:
+        # Unexpected reply, e.g. an error message instead of the object list
         return None
 
     # Cross-match objects
