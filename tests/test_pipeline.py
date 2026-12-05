@@ -1963,5 +1963,163 @@ class TestSplitImage:
         assert mask_block.shape == (128, 128)
 
 
+class TestFilterTransientCandidates:
+    """cross-matches surviving candidates against a catalogue and drops
+    objects already found there."""
+
+    def _obj(self):
+        obj = Table()
+        obj['ra'] = [10.0, 10.01, 10.02]
+        obj['dec'] = [20.0, 20.01, 20.02]
+        obj['mag'] = [15.0, 15.0, 15.0]
+        obj['magerr'] = [0.01, 0.01, 0.01]
+        obj['flags'] = [0, 0, 0]
+        obj['fwhm'] = [3.0, 3.0, 3.0]
+        return obj
+
+    @pytest.mark.unit
+    def test_ned_match_removes_candidate_end_to_end(self, monkeypatch):
+        """ned=True cross-matches through catalogs.xmatch_ned,
+        only mocking the NedClass query_region call."""
+        import astroquery.ipac.ned as ned_module
+
+        match = Table()
+        match['Object Name'] = ['NGC 1']
+
+        def query_region(self, coordinates, **kwargs):
+            # Only the second candidate (10.01, 20.01) is a known NED object
+            if abs(coordinates.ra.deg - 10.01) < 1e-6:
+                return match.copy()
+            return None
+
+        monkeypatch.setattr(ned_module.NedClass, 'query_region', query_region)
+
+        result = pipeline.filter_transient_candidates(
+            self._obj(), ned=True, skybot=False, flagged=False, pixscale=0.0002778, fwhm=3.0,
+        )
+
+        assert len(result) == 2
+        assert sorted(result['ra'].tolist()) == [10.0, 10.02]
+
+    @pytest.mark.unit
+    def test_flagged_removes_flagged_objects(self):
+        """flagged=True drops objects with any flagmask bit set - pure local
+        filtering, no network involved."""
+        obj = self._obj()
+        obj['flags'] = [0, 0x100, 0]  # second object flagged (within the default flagmask)
+
+        result = pipeline.filter_transient_candidates(
+            obj, flagged=True, skybot=False, ned=False, pixscale=0.0002778, fwhm=3.0,
+        )
+
+        assert len(result) == 2
+        assert sorted(result['ra'].tolist()) == [10.0, 10.02]
+
+    @pytest.mark.unit
+    def test_reference_catalogue_removes_matched_candidate(self):
+        """cat=... cross-matches positionally against a provided reference
+        catalogue - pure local computation, no network."""
+        cat = Table()
+        cat['RAJ2000'] = [10.01]
+        cat['DEJ2000'] = [20.01]
+
+        result = pipeline.filter_transient_candidates(
+            self._obj(), cat=cat, skybot=False, ned=False, flagged=False,
+            pixscale=0.0002778, fwhm=3.0,
+        )
+
+        assert len(result) == 2
+        assert sorted(result['ra'].tolist()) == [10.0, 10.02]
+
+    @pytest.mark.unit
+    def test_vizier_match_removes_candidate_end_to_end(self, monkeypatch):
+        """vizier=[...] cross-matches through the real catalogs.xmatch_objects,
+        only mocking the CDS XMatch HTTP call itself."""
+        votable = '''<?xml version="1.0"?>
+<VOTABLE version="1.3" xmlns="http://www.ivoa.net/xml/VOTable/v1.3">
+<RESOURCE type="results">
+<TABLE>
+<FIELD name="angDist" datatype="double"/>
+<FIELD name="ra" datatype="double"/>
+<FIELD name="dec" datatype="double"/>
+<FIELD name="stdpipe_id" datatype="int"/>
+<FIELD name="RAJ2000" datatype="double"/>
+<FIELD name="DEJ2000" datatype="double"/>
+<FIELD name="gmag" datatype="double"/>
+<DATA><TABLEDATA>
+<TR><TD>0.1</TD><TD>10.01</TD><TD>20.01</TD><TD>1</TD><TD>10.01</TD><TD>20.01</TD><TD>18.0</TD></TR>
+</TABLEDATA></DATA>
+</TABLE>
+</RESOURCE>
+</VOTABLE>'''
+
+        class _FakeResponse:
+            status_code = 200
+            content = votable.encode()
+
+            def raise_for_status(self):
+                pass
+
+        monkeypatch.setattr(pipeline.catalogs.requests, 'post', lambda *a, **kw: _FakeResponse())
+
+        result = pipeline.filter_transient_candidates(
+            self._obj(), vizier=['ps1'], skybot=False, ned=False, flagged=False,
+            pixscale=0.0002778, fwhm=3.0,
+        )
+
+        assert len(result) == 2
+        assert sorted(result['ra'].tolist()) == [10.0, 10.02]
+
+    @pytest.mark.unit
+    def test_skybot_match_removes_candidate_end_to_end(self, monkeypatch):
+        """skybot=True cross-matches through catalogs.xmatch_skybot,
+        only mocking the SkyBoT cone_search call itself."""
+        reply = Table()
+        reply['RA'] = [10.01]
+        reply['DEC'] = [20.01]
+        monkeypatch.setattr(pipeline.catalogs.Skybot, 'cone_search', lambda *a, **kw: reply)
+
+        result = pipeline.filter_transient_candidates(
+            self._obj(), skybot=True, ned=False, flagged=False, time='2026-09-26T00:00:00',
+            pixscale=0.0002778, fwhm=3.0,
+        )
+
+        assert len(result) == 2
+        assert sorted(result['ra'].tolist()) == [10.0, 10.02]
+
+    @pytest.mark.unit
+    def test_remove_false_annotates_without_removing(self):
+        """remove=False keeps every object and annotates which filter matched
+        it instead of dropping it."""
+        cat = Table()
+        cat['RAJ2000'] = [10.01]
+        cat['DEJ2000'] = [20.01]
+
+        result = pipeline.filter_transient_candidates(
+            self._obj(), cat=cat, skybot=False, ned=False, flagged=False, remove=False,
+            pixscale=0.0002778, fwhm=3.0,
+        )
+
+        assert len(result) == 3
+        assert list(result['candidate_refcat']) == [False, True, False]
+        assert list(result['candidate_good']) == [True, False, True]
+
+    @pytest.mark.unit
+    def test_get_candidates_false_returns_boolean_mask(self):
+        """get_candidates=False returns just the survival mask, same length
+        as the input, instead of a filtered/annotated table."""
+        cat = Table()
+        cat['RAJ2000'] = [10.01]
+        cat['DEJ2000'] = [20.01]
+
+        mask = pipeline.filter_transient_candidates(
+            self._obj(), cat=cat, skybot=False, ned=False, flagged=False,
+            get_candidates=False, pixscale=0.0002778, fwhm=3.0,
+        )
+
+        assert list(mask) == [True, False, True]
+
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

@@ -603,6 +603,7 @@ def filter_transient_candidates(
             sr,
             col_ra=obj_col_ra,
             col_dec=obj_col_dec,
+            verbose=verbose,
         )
         if xcat is not None and len(xcat):
             if callable(vizier_checker_fn):

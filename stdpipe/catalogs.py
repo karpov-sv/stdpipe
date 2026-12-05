@@ -5,13 +5,12 @@ Module containing the routines for handling various online catalogues.
 import io, os, posixpath, re, shutil, tempfile, time, warnings
 import numpy as np
 
-from astropy.table import Table, MaskedColumn, vstack
+from astropy.table import Table, MaskedColumn, vstack, hstack
 from astropy.io.votable import parse as parse_votable
 import requests
 
 from astroquery.vizier import Vizier
 from astroquery.exceptions import TableParseError
-from astroquery.xmatch import XMatch
 from astroquery.imcce import Skybot
 from astroquery.ipac.ned import Ned
 from astropy.coordinates import SkyCoord
@@ -1543,8 +1542,17 @@ def get_cat_vizier(
     return cat
 
 
-def xmatch_objects(obj, catalog='ps1', sr=3 / 3600, col_ra='ra', col_dec='dec', augment_bands=True):
+_XMATCH_URL = 'https://cdsxmatch.cds.unistra.fr/xmatch/api/v1/sync'
+
+
+def xmatch_objects(
+    obj, catalog='ps1', sr=3 / 3600, col_ra='ra', col_dec='dec',
+    augment_bands=True, timeout=(10, 60), verbose=False,
+):
     """Cross-match object list with a Vizier catalogue using the CDS XMatch service.
+
+    Falls back to fetching the catalogue directly and matching locally if CDS XMatch
+    is unreachable.
 
     Parameters
     ----------
@@ -1560,13 +1568,18 @@ def xmatch_objects(obj, catalog='ps1', sr=3 / 3600, col_ra='ra', col_dec='dec', 
         Column name in ``obj`` containing Declination values.
     augment_bands : bool, optional
         If True (default), augment photometry with derived bands where supported.
+    timeout : float or (float, float), optional
+        Request timeout, as a single value or a ``(connect, read)`` tuple.
+    verbose : bool or callable, optional
+        Whether to show verbose messages. May be boolean or a ``print``-like callable.
 
     Returns
     -------
     astropy.table.Table or None
-        Table of matched objects augmented with columns from the Vizier catalogue,
-        or None if the XMatch service failed.
+        Table of matched objects augmented with columns from the Vizier catalogue
+        (empty when no matches), or None if the catalogue could not be reached.
     """
+    log = (verbose if callable(verbose) else print) if verbose else lambda *args, **kwargs: None
 
     if catalog in catalogs:
         vizier_id = catalogs.get(catalog)['vizier']
@@ -1577,34 +1590,96 @@ def xmatch_objects(obj, catalog='ps1', sr=3 / 3600, col_ra='ra', col_dec='dec', 
         if col not in obj.colnames:
             raise KeyError(f"Column {col} not found in the object list")
 
-    xmatch = XMatch()
-    if 'u-strasbg.fr' in xmatch.URL:
-        # astroquery up to at least 0.4.11 uses the legacy domain, which drops
-        # large uploads; this is the URL of its development version
-        xmatch.URL = 'https://cdsxmatch.cds.unistra.fr/xmatch/api/v1/sync'
-
-    # Any failure of the service (HTTP errors, VOTable or HTML error pages that
-    # astroquery cannot parse) is reported as a warning, so that the callers
-    # may skip the cross-match
     try:
-        xcat = xmatch.query(
-            cat1=obj,
-            cat2='vizier:' + vizier_id,
-            max_distance=sr * u.deg,
-            colRA1=col_ra,
-            colDec1=col_dec,
-        )
+        xcat = _xmatch_objects_cds(obj, vizier_id, sr, col_ra, col_dec, timeout=timeout)
     except Exception as e:
-        warnings.warn(f"CDS XMatch query failed for catalogue {catalog}: {e}")
-        return None
-
-    _sanitize_column_names(xcat)
+        log(f"Warning: CDS XMatch query failed for catalogue {catalog}, falling back to local matching: {e}")
+        xcat = _xmatch_objects_fallback(obj, catalog, sr, col_ra, col_dec, timeout=timeout, log=log)
+        if xcat is None:
+            warnings.warn(f"XMatch and fallbacks failed for catalogue {catalog}")
+            return None
 
     if augment_bands:
         # Augment catalogue with additional bandpasses
         augment_cat_bands(xcat, catalog=catalog if catalog in catalogs else None)
 
     return xcat
+
+
+def _xmatch_objects_cds(obj, vizier_id, sr, col_ra, col_dec, timeout=(10, 60)):
+    """CDS XMatch REST call.
+    Returns `obj` joined with matched objects.
+    Raises on any failure (network, HTTP, or parse error); never catches.
+    """
+    cat2 = vizier_id if vizier_id.startswith('vizier:') else 'vizier:' + vizier_id
+
+    csv_buf = io.StringIO()
+    obj.write(csv_buf, format='ascii.csv')
+    csv_buf.seek(0)
+
+    payload = {
+        'request': 'xmatch',
+        'distMaxArcsec': (sr * u.deg).to(u.arcsec).value,
+        'RESPONSEFORMAT': 'votable',
+        'cat2': cat2,
+        'area': 'allsky',
+        'colRA1': col_ra,
+        'colDec1': col_dec,
+    }
+    files = {'cat1': ('cat1.csv', csv_buf.read())}
+
+    r = requests.post(_XMATCH_URL, data=payload, files=files, timeout=timeout)
+    r.raise_for_status()
+
+    xcat = Table.read(io.BytesIO(r.content), format='votable', use_names_over_ids=True)
+    _sanitize_column_names(xcat)
+
+    return xcat
+
+
+def _xmatch_objects_fallback(obj, catalog, sr, col_ra, col_dec, timeout=(10, 60), log=None):
+    """CDS XMatch fallback: fetch the catalogue directly and match it locally.
+    Reproduces CDS XMatch output shape.
+
+    Returns None on error.
+    """
+    log = log or (lambda *args, **kwargs: None)
+    try:
+        ra0, dec0, obj_sr0 = astrometry.get_objects_center(obj, col_ra=col_ra, col_dec=col_dec)
+    except Exception as e:
+        log('Could not determine field center for XMatch fallback:', str(e)[:200])
+        return None
+
+    log('Trying a direct VizieR catalogue fetch and local match as an XMatch fallback')
+    try:
+        cat = get_cat_vizier(
+            ra0, dec0, obj_sr0 + 2.0 * sr, catalog, augment_bands=False, timeout=timeout, verbose=log
+        )
+    except Exception as e:
+        log('Direct VizieR catalogue fetch failed:', str(e)[:200])
+        return None
+    if cat is None or not len(cat):
+        return None
+    if cat.meta.get('truncated'):
+        warnings.warn(
+            f"Fallback catalogue {catalog} was truncated at a row cap; "
+            "the local match may miss some real matches"
+        )
+
+    oidx, cidx, dist = astrometry.spherical_match(
+        obj[col_ra], obj[col_dec], cat['RAJ2000'], cat['DEJ2000'], sr
+    )
+
+    # only add _2 to colliding columns as in CDS XMatch
+    cat1_part = obj[oidx]
+    cat2_part = cat[cidx]
+    for name in set(cat1_part.colnames) & set(cat2_part.colnames):
+        cat2_part.rename_column(name, name + '_2')
+
+    xcat = hstack([cat1_part, cat2_part])
+    xcat['angDist'] = dist * 3600.0  # CDS XMatch's convention
+
+    return xcat[['angDist'] + [c for c in xcat.colnames if c != 'angDist']]
 
 
 def xmatch_skybot(obj, sr=10 / 3600, time=None, col_ra='ra', col_dec='dec', col_id='id'):
@@ -1673,6 +1748,8 @@ def xmatch_ned(obj, sr=3 / 3600, col_ra='ra', col_dec='dec', col_id='id'):
 
     .. note::
         Queries NED one object at a time, so this is slow for large lists.
+        A single failing query aborts all the remaining ones and raises
+        ``UserWarning``.
 
     Parameters
     ----------
@@ -1690,20 +1767,24 @@ def xmatch_ned(obj, sr=3 / 3600, col_ra='ra', col_dec='dec', col_id='id'):
     Returns
     -------
     astropy.table.Table or list
-        Table of NED objects with an ``id`` column referencing the matched input
-        objects, or an empty list if no matches are found.
+        Table of NED objects (with a ``col_id`` column referencing the
+        matched input objects) that matched before the first failure, or an
+        empty list if nothing matched.
     """
 
     xcat = []
 
-    # FIXME: is there more optimal way to query NED for multiple sky positions?..
-    for row in obj:
-        res = Ned().query_region(SkyCoord(row[col_ra], row[col_dec], unit='deg'), sr * u.deg)
+    try:
+        # FIXME: is there more optimal way to query NED for multiple sky positions?..
+        for row in obj:
+            res = Ned().query_region(SkyCoord(row[col_ra], row[col_dec], unit='deg'), radius=sr * u.deg)
 
-        if res:
-            res['id'] = row[col_id]
+            if res:
+                res[col_id] = row[col_id]
 
-            xcat.append(res)
+                xcat.append(res)
+    except Exception as e:
+        warnings.warn(f"NED query failed, remaining objects were not checked: {e}")
 
     if xcat:
         xcat = vstack(xcat, join_type='exact', metadata_conflicts='silent')
