@@ -1596,7 +1596,7 @@ def xmatch_objects(
         log(f"Warning: CDS XMatch query failed for catalogue {catalog}, falling back to local matching: {e}")
         xcat = _xmatch_objects_fallback(obj, catalog, sr, col_ra, col_dec, timeout=timeout, log=log)
         if xcat is None:
-            log(f"Local XMatch fallback failed for catalogue {catalog}: {e}")
+            warnings.warn(f"XMatch and fallbacks failed for catalogue {catalog}")
             return None
 
     if augment_bands:
@@ -1651,9 +1651,13 @@ def _xmatch_objects_fallback(obj, catalog, sr, col_ra, col_dec, timeout=(10, 60)
         return None
 
     log('Trying a direct VizieR catalogue fetch and local match as an XMatch fallback')
-    cat = get_cat_vizier(
-        ra0, dec0, obj_sr0 + 2.0 * sr, catalog, augment_bands=False, timeout=timeout, verbose=log
-    )
+    try:
+        cat = get_cat_vizier(
+            ra0, dec0, obj_sr0 + 2.0 * sr, catalog, augment_bands=False, timeout=timeout, verbose=log
+        )
+    except Exception as e:
+        log('Direct VizieR catalogue fetch failed:', str(e)[:200])
+        return None
     if cat is None or not len(cat):
         return None
     if cat.meta.get('truncated'):
@@ -1763,8 +1767,8 @@ def xmatch_ned(obj, sr=3 / 3600, col_ra='ra', col_dec='dec', col_id='id'):
     Returns
     -------
     astropy.table.Table or list
-        Table of NED objects (with an ``id`` column referencing the matched
-        input objects) that matched before the first failure, or an
+        Table of NED objects (with a ``col_id`` column referencing the
+        matched input objects) that matched before the first failure, or an
         empty list if nothing matched.
     """
 
@@ -1776,7 +1780,7 @@ def xmatch_ned(obj, sr=3 / 3600, col_ra='ra', col_dec='dec', col_id='id'):
             res = Ned().query_region(SkyCoord(row[col_ra], row[col_dec], unit='deg'), radius=sr * u.deg)
 
             if res:
-                res['id'] = row[col_id]
+                res[col_id] = row[col_id]
 
                 xcat.append(res)
     except Exception as e:
