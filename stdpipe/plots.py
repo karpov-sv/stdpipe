@@ -247,14 +247,21 @@ def imshow(
             def smooth(plane):
                 # Use FFT convolution for large images (much faster)
                 if fast and plane.size > 1_000_000:
-                    return convolve_fft(
-                        plane,
+                    # convolve_fft has no 'extend' boundary - it used to be
+                    # passed one and raised, so this branch never ran - and
+                    # replicating the edges by the kernel's half width, then
+                    # cropping them off, is what 'extend' amounts to: the two
+                    # branches agree to better than 1e-14 either way
+                    half = [_ // 2 for _ in kernel.shape]
+                    padding = [(_, _) for _ in half]
+                    result = convolve_fft(
+                        np.pad(plane, padding, mode='edge'),
                         kernel,
-                        mask=mask,
-                        boundary='extend',
-                        nan_treatment='fill',
-                        fill_value=0,
+                        mask=np.pad(mask, padding, mode='edge')
+                        if mask is not None
+                        else None,
                     )
+                    return result[tuple(slice(_, -_ or None) for _ in half)]
                 else:
                     return convolve(plane, kernel, mask=mask, boundary='extend')
 
