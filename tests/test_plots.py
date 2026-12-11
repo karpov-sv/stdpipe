@@ -295,6 +295,46 @@ def test_imshow_rgb_non_finite():
         plt.close(fig)
 
 
+@pytest.mark.filterwarnings('ignore:nan_treatment=:astropy.utils.exceptions.AstropyUserWarning')
+@pytest.mark.parametrize('r0', [0.7, 2, 5])
+def test_imshow_smoothing_matches_astropy_convolve(r0):
+    """Smoothing a large image (> 1 Mpx, where the old FFT branch kicked in)
+    should be astropy convolve with 'extend' boundary, masked and non-finite
+    pixels interpolated over, and NaN only in holes wider than the kernel"""
+    from astropy.convolution import Gaussian2DKernel, convolve
+
+    rng = np.random.default_rng(1)
+    image = rng.normal(100, 10, (1100, 1000)) + np.linspace(0, 500, 1000)
+    image[50:53, 50:53] = np.nan  # small hole, interpolated over
+    image[0:2, :] = np.nan  # edge rows
+    image[200, 200] = np.inf  # should not spread over the kernel footprint
+    image[500:560, 300:360] = np.nan  # hole wider than the kernel
+    mask = np.zeros(image.shape, dtype=bool)
+    mask[700:760, 100:900] = True  # masked band wider than the kernel
+    mask[-3:, :5] = True  # masked corner
+
+    expected = convolve(
+        image,
+        Gaussian2DKernel(r0),
+        mask=mask | ~np.isfinite(image),
+        boundary='extend',
+    )
+
+    fig, ax = plt.subplots()
+    try:
+        img = plots.imshow(image, mask=mask, r0=r0, show_colorbar=False, ax=ax)
+        result = np.ma.filled(np.asarray(img.get_array(), dtype=float), np.nan)
+    finally:
+        plt.close(fig)
+
+    assert result.shape == image.shape
+    assert np.array_equal(np.isfinite(result), np.isfinite(expected))
+    assert np.isfinite(result[200, 200])
+    assert np.isnan(result[530, 330]) and np.isnan(result[730, 500])
+    good = np.isfinite(expected)
+    assert np.allclose(result[good], expected[good], rtol=1e-5)
+
+
 def test_imshow_matches_matplotlib_extent():
     image = np.arange(12).reshape(3, 4)
 

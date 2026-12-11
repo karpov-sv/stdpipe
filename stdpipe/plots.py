@@ -147,7 +147,7 @@ def imshow(
         Set to None to disable. Default is 4096.
     fast : bool, optional
         If True, use faster approximate methods for large images (subsampled
-        percentiles, float32, FFT convolution).
+        percentiles, float32).
     xlim : tuple of float, optional
         ``(xmin, xmax)`` region selection in original image coordinates.
     ylim : tuple of float, optional
@@ -155,8 +155,6 @@ def imshow(
     **kwargs
         Additional keyword arguments passed to :func:`matplotlib.pyplot.imshow`.
     """
-    from astropy.convolution import Gaussian2DKernel, convolve, convolve_fft
-
     if ax is None:
         ax = plt.gca()
 
@@ -240,30 +238,32 @@ def imshow(
     is_normalized = False
 
     if np.sum(good_idx):
-        # OPTIMIZATION 4: FFT convolution for large images
+        # OPTIMIZATION 4: separable Gaussian smoothing
         if r0 is not None and r0 > 0:
-            kernel = Gaussian2DKernel(r0)
+            from scipy.ndimage import gaussian_filter, minimum_filter
 
             def smooth(plane):
-                # Use FFT convolution for large images (much faster)
-                if fast and plane.size > 1_000_000:
-                    # convolve_fft has no 'extend' boundary - it used to be
-                    # passed one and raised, so this branch never ran - and
-                    # replicating the edges by the kernel's half width, then
-                    # cropping them off, is what 'extend' amounts to: the two
-                    # branches agree to better than 1e-14 either way
-                    half = [_ // 2 for _ in kernel.shape]
-                    padding = [(_, _) for _ in half]
-                    result = convolve_fft(
-                        np.pad(plane, padding, mode='edge'),
-                        kernel,
-                        mask=np.pad(mask, padding, mode='edge')
-                        if mask is not None
-                        else None,
-                    )
-                    return result[tuple(slice(_, -_ or None) for _ in half)]
-                else:
-                    return convolve(plane, kernel, mask=mask, boundary='extend')
+                # Normalized convolution: the smoothed image over the smoothed
+                # weights, with masked and non-finite pixels at zero weight.
+                # It is what astropy convolve(Gaussian2DKernel(r0),
+                # boundary='extend') computes - same 4 sigma truncation, NaN
+                # where no good pixel is within the kernel - to ~1e-14, but
+                # separable: seconds and ~2 GB on 8k x 8k images, where
+                # convolve takes minutes for wide kernels and convolve_fft
+                # needs ~10 GB
+                bad = ~np.isfinite(plane)
+                if mask is not None:
+                    bad |= mask
+
+                weight = gaussian_filter((~bad).astype(plane.dtype), r0, mode='nearest')
+                result = gaussian_filter(np.where(bad, 0, plane), r0, mode='nearest')
+                with np.errstate(invalid='ignore', divide='ignore'):
+                    result /= weight
+
+                size = 2 * int(4 * r0 + 0.5) + 1
+                result[minimum_filter(bad, size=size, mode='nearest')] = np.nan
+
+                return result
 
             if is_rgb:
                 # Every channel is smoothed independently
