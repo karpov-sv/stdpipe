@@ -4,7 +4,6 @@ from matplotlib.patches import Circle
 from matplotlib import rcParams
 import builtins
 
-from astropy.stats import mad_std
 from astropy.visualization import ImageNormalize
 from astropy.visualization.stretch import (
     HistEqStretch,
@@ -15,13 +14,7 @@ from astropy.visualization.stretch import (
     AsinhStretch,
     SinhStretch,
 )
-from astropy.convolution import Gaussian2DKernel, convolve, convolve_fft
-
 from mpl_toolkits.axes_grid1 import make_axes_locatable
-from scipy.stats import binned_statistic_2d
-from scipy.spatial import Voronoi
-
-from . import photometry
 
 # Intensity stretches supported by imshow(), with the same parameters as the
 # ones Astropy simple_norm() would use. 'histeq' is handled separately as it
@@ -162,6 +155,8 @@ def imshow(
     **kwargs
         Additional keyword arguments passed to :func:`matplotlib.pyplot.imshow`.
     """
+    from astropy.convolution import Gaussian2DKernel, convolve, convolve_fft
+
     if ax is None:
         ax = plt.gca()
 
@@ -431,6 +426,8 @@ def binned_map(
     **kwargs
         Additional keyword arguments passed to :func:`matplotlib.pyplot.imshow`.
     """
+    from scipy.stats import binned_statistic_2d
+
     gmag0, xe, ye, binnumbers = binned_statistic_2d(
         x, y, value, bins=bins, statistic=statistic, range=range
     )
@@ -688,6 +685,8 @@ def adaptive_binned_map(
     **kwargs
         Additional keyword arguments passed to matplotlib.
     """
+    from scipy.spatial import Voronoi
+
     x = np.asarray(x)
     y = np.asarray(y)
     value = np.asarray(value)
@@ -996,6 +995,7 @@ def plot_cutout(
     **kwargs
         Additional keyword arguments passed to :func:`imshow` for each plane.
     """
+    from .photometry_model import format_color_term
 
     curplot = 1
 
@@ -1074,7 +1074,7 @@ def plot_cutout(
                     and 'mag_color_term' in cutout['meta']
                     and cutout['meta']['mag_color_term'] is not None
                 ):
-                    title += ' ' + photometry.format_color_term(
+                    title += ' ' + format_color_term(
                         cutout['meta']['mag_color_term'],
                         color_name=cutout['meta']['mag_color_name'],
                     )
@@ -1125,6 +1125,8 @@ def plot_photometric_match(m, ax=None, mode='mag', show_masked=True, show_final=
     **kwargs
         Additional keyword arguments passed to :func:`binned_map` where applicable.
     """
+    from .photometry_model import format_color_term
+
     if ax is None:
         ax = plt.gca()
 
@@ -1137,7 +1139,7 @@ def plot_photometric_match(m, ax=None, mode='mag', show_masked=True, show_final=
         and 'color_term' in m.keys()
         and m['color_term'] is not None
     ):
-        model_str += ' ' + photometry.format_color_term(
+        model_str += ' ' + format_color_term(
             m['color_term'],
             color_name='%s - %s'
             % (
@@ -1270,7 +1272,7 @@ def plot_photometric_match(m, ax=None, mode='mag', show_masked=True, show_final=
         )
         ax.set_ylabel('Instrumental - Model')
 
-        ax.set_title('color term = ' + photometry.format_color_term(m['color_term']))
+        ax.set_title('color term = ' + format_color_term(m['color_term']))
 
         ax.text(0.02, 0.05, model_str, transform=ax.transAxes)
 
@@ -1361,6 +1363,8 @@ def plot_detection_limit(
     ax : matplotlib.axes.Axes, optional
         Axes to draw on; defaults to the current axes.
     """
+    from .photometry_model import get_detection_limit_sn
+
     if ax is None:
         ax = plt.gca()
 
@@ -1371,7 +1375,7 @@ def plot_detection_limit(
 
     ax.axhline(sn, color='black', ls='--', label=f"S/N={sn}")
 
-    mag0, sn_model = photometry.get_detection_limit_sn(mag, mag_sn, sn=sn, get_model=True)
+    mag0, sn_model = get_detection_limit_sn(mag, mag_sn, sn=sn, get_model=True)
     if mag0 is not None:
         x0 = np.linspace(np.nanmin(mag) - 1, max(np.nanmax(mag), mag0 + 1))
         ax.plot(x0, sn_model(x0), '-', color='red', label='Model')
@@ -1436,6 +1440,8 @@ def plot_mag_histogram(
     ax : matplotlib.axes.Axes, optional
         Axes to draw on; defaults to the current axes.
     """
+    from .photometry_model import get_detection_limit_sn
+
     if ax is None:
         ax = plt.gca()
 
@@ -1496,7 +1502,7 @@ def plot_mag_histogram(
         ax.set_xlabel('Magnitude')
 
     if sn:
-        mag0 = photometry.get_detection_limit_sn(mag, mag_sn, sn=sn)
+        mag0 = get_detection_limit_sn(mag, mag_sn, sn=sn)
         if mag0 is not None:
             ax.axvline(mag0, ls=':', color='red', alpha=0.3, label=f"S/N={sn}")
 
